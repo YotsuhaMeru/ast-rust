@@ -9,6 +9,7 @@ impl Engine {
         let data = SaveData {
             script: self.script_name.clone(),
             block: self.position.block,
+            command: self.position.command,
             background: self.background.clone(),
             background_layers: self.background_layers.clone(),
             foregrounds: self
@@ -16,6 +17,10 @@ impl Engine {
                 .iter()
                 .map(|layer| (layer.id, layer.file.clone(), layer.face.clone()))
                 .collect(),
+            framed_foregrounds: self.framed_foregrounds.clone(),
+            flags: self.flags.clone(),
+            save_title: self.save_title.clone(),
+            unlocked_scenes: self.unlocked_scenes.clone(),
         };
         fs::write(self.save_path(), serde_json::to_vec_pretty(&data)?)?;
         Ok(())
@@ -27,6 +32,12 @@ impl Engine {
         let data: SaveData = serde_json::from_slice(&bytes)?;
         self.switch_script(&data.script, None).await?;
         self.position.block = data.block.min(self.script.blocks.len().saturating_sub(1));
+        self.position.command = data.command.min(
+            self.script
+                .blocks
+                .get(self.position.block)
+                .map_or(0, |block| block.commands.len()),
+        );
         self.background = data.background;
         self.background_layers = data.background_layers;
         self.foregrounds = data
@@ -42,6 +53,18 @@ impl Engine {
                 y: 0.0,
             })
             .collect();
+        self.framed_foregrounds = data
+            .framed_foregrounds
+            .into_iter()
+            .map(|mut frame| {
+                frame.started = f64::NEG_INFINITY;
+                frame.entry_x = 0.0;
+                frame
+            })
+            .collect();
+        self.flags = data.flags;
+        self.save_title = data.save_title;
+        self.unlocked_scenes = data.unlocked_scenes;
         self.wait = WaitState::None;
         Ok(())
     }

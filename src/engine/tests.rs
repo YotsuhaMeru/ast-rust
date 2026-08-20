@@ -1,16 +1,19 @@
 use super::{
-    ImageLayer, Layer,
+    FramedForeground, ImageLayer, Layer, LayerAnimation,
     graphics::{
         image_animation_descriptor, image_base_path, image_candidates, parse_image_animation,
         png_position,
     },
-    media::{resolve_movie_key, staff_roll_duration},
+    media::{resolve_movie_path, staff_roll_duration},
     preload::script_preload_assets,
+    runtime::{foreground_animation_defaults, foreground_animation_duration},
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        background_layer_from_command, evaluate_flag_expression, foreground_changes_composition,
-        message_portrait_file, message_portrait_path, parse_hex_color, unsupported_warning,
-        warning_is_new,
+        apply_framed_foreground_to, attach_foreground_to_frame, background_layer_from_command,
+        evaluate_flag_condition, evaluate_flag_expression, foreground_changes_composition,
+        frame_center_x, framed_foreground_from_command, framed_foreground_offset,
+        layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
+        unsupported_warning, warning_is_new,
     },
 };
 use crate::{
@@ -28,6 +31,12 @@ fn resolves_nested_artemis_image_paths() {
     assert_eq!(image_base_path(":fa/hiy/fa/"), "image/fg/hiy/fa");
     assert_eq!(image_base_path(":sys/"), "image/sys");
     assert_eq!(image_base_path(":ani/"), "image/anime");
+    assert_eq!(image_base_path(":ani/effect/"), "image/anime/effect");
+    assert_eq!(image_base_path(":fgf/"), "image/sys");
+    assert_eq!(image_base_path(":hev/route/"), "image/evmask/route");
+    assert_eq!(image_base_path(":rule/"), "image/rule");
+    assert_eq!(image_base_path(":mask/"), "image/mask");
+    assert_eq!(image_base_path(":line/"), "image/line");
     assert_eq!(
         image_animation_descriptor("line2", ":ani/"),
         "image/anime/line2.ipt"
@@ -90,6 +99,17 @@ fn foreground_command(source: &str) -> Command {
     let root = parse_document(source).unwrap();
     Command {
         name: "fg".to_owned(),
+        arguments: match &root.array[0] {
+            Value::Table(table) => table.clone(),
+            _ => panic!("expected command table"),
+        },
+    }
+}
+
+fn framed_foreground_command(source: &str) -> Command {
+    let root = parse_document(source).unwrap();
+    Command {
+        name: "fgf".to_owned(),
         arguments: match &root.array[0] {
             Value::Table(table) => table.clone(),
             _ => panic!("expected command table"),
@@ -267,6 +287,68 @@ fn foreground_type_replacement_does_not_change_composition() {
 }
 
 #[test]
+fn framed_foreground_matches_native_frame_mapping_and_lifecycle() {
+    let open = framed_foreground_command(
+        r#"{{"fgf",frame="frame_ctr",ch="妃愛",disp="出左",bgpx=":bg/",bg="bg005_c",mode=3}}"#,
+    );
+    let mut frames = Vec::<FramedForeground>::new();
+    let mut foregrounds = Vec::new();
+    assert!(apply_framed_foreground_to(
+        &mut frames,
+        &mut foregrounds,
+        &open,
+        10.0
+    ));
+    assert_eq!(frame_center_x("frame_ctr"), Some(960.0));
+    assert_eq!(frames[0].background_file, "bg005_c");
+    assert_eq!(framed_foreground_offset(&frames[0], 10.0), 80.0);
+    assert_eq!(framed_foreground_offset(&frames[0], 10.25), 0.0);
+
+    apply_foreground_to(
+        &mut foregrounds,
+        &mut HashMap::new(),
+        &foreground_command(
+            r#"{{"fg",ch="妃愛",file="hiy_z1a0510",face="a0003",id=23,mode=3,path=":fg/hiy/z1/",x=0}}"#,
+        ),
+    );
+    assert!(attach_foreground_to_frame(
+        &mut frames,
+        &mut foregrounds,
+        "妃愛"
+    ));
+    assert!(foregrounds.is_empty());
+    assert_eq!(frames[0].foreground.as_ref().unwrap().x, 320.0);
+
+    let close = framed_foreground_command(r#"{{"fgf",frame="frame_ctr",disp="消右",mode=-1}}"#);
+    assert!(apply_framed_foreground_to(
+        &mut frames,
+        &mut foregrounds,
+        &close,
+        11.0
+    ));
+    assert!(frames.is_empty());
+}
+
+#[test]
+fn framed_foreground_uses_native_defaults_and_rejects_unknown_frames() {
+    let command = framed_foreground_command(
+        r#"{{"fgf",frame="frame_rts",ch="詩乃",disp="出",bg="black",mode=3}}"#,
+    );
+    let frame = framed_foreground_from_command(&command, 3.0).unwrap();
+    assert_eq!(frame_center_x("frame_rts"), Some(1100.0));
+    assert_eq!(frame.background_path, ":bg/");
+    assert_eq!(frame.duration, 0.25);
+    assert_eq!(frame.entry_x, 0.0);
+    assert!(
+        framed_foreground_from_command(
+            &framed_foreground_command(r#"{{"fgf",frame="unknown",mode=3}}"#),
+            0.0
+        )
+        .is_none()
+    );
+}
+
+#[test]
 fn converts_message_portrait_assets_like_artemis() {
     assert_eq!(message_portrait_file("hiy_noa0500"), "hiy_noa0500");
     assert_eq!(message_portrait_file("asu_z1a0210"), "asu_noa0210");
@@ -299,6 +381,44 @@ fn describes_unsupported_foreground_animation() {
 }
 
 #[test]
+fn foreground_animation_timings_match_native_tween_sequences() {
+    assert_eq!(foreground_animation_defaults("おじぎ"), Some((600.0, 20.0)));
+    assert_eq!(foreground_animation_duration("びっくり", 120.0), 240.0);
+    assert_eq!(foreground_animation_duration("おじぎ", 600.0), 1_500.0);
+    assert_eq!(foreground_animation_duration("うなづく", 120.0), 240.0);
+    assert_eq!(foreground_animation_duration("うんうん", 100.0), 400.0);
+    assert_eq!(foreground_animation_duration("いいえ", 120.0), 480.0);
+    assert_eq!(foreground_animation_duration("縦揺れ", 50.0), 450.0);
+    assert_eq!(foreground_animation_defaults("停止"), None);
+    assert_eq!(foreground_animation_defaults("ゆらゆら"), None);
+}
+
+#[test]
+fn foreground_animation_offsets_follow_native_keyframes() {
+    let animation = |action: &str, duration: f64, size: f32| LayerAnimation {
+        id: 13,
+        action: action.to_owned(),
+        started: 10.0,
+        duration,
+        size,
+    };
+
+    let surprise = animation("びっくり", 0.24, 15.0);
+    assert_eq!(layer_animation_offset(&surprise, 10.0).y, 0.0);
+    assert_eq!(layer_animation_offset(&surprise, 10.12).y, -15.0);
+    assert_eq!(layer_animation_offset(&surprise, 10.24).y, 0.0);
+
+    let bow = animation("おじぎ", 1.5, 20.0);
+    assert_eq!(layer_animation_offset(&bow, 10.6).y, 20.0);
+    assert_eq!(layer_animation_offset(&bow, 11.5).y, 0.0);
+
+    let denial = animation("いいえ", 0.48, 12.0);
+    assert_eq!(layer_animation_offset(&denial, 10.12).x, -12.0);
+    assert_eq!(layer_animation_offset(&denial, 10.24).x, 12.0);
+    assert_eq!(layer_animation_offset(&denial, 10.48).x, 0.0);
+}
+
+#[test]
 fn describes_generic_unsupported_command() {
     let command = Command {
         name: "quake".to_owned(),
@@ -324,9 +444,31 @@ fn evaluates_supported_numeric_flag_expressions() {
     assert!(evaluate_flag_expression(&mut flags, "f.hiy=f.hiy+1"));
     assert!(evaluate_flag_expression(&mut flags, "f.hiy = f.hiy + 1"));
     assert!(evaluate_flag_expression(&mut flags, "f.kyo22=1"));
+    assert!(evaluate_flag_expression(&mut flags, "g.asu=1"));
     assert_eq!(flags.get("f.hiy"), Some(&2.0));
     assert_eq!(flags.get("f.kyo22"), Some(&1.0));
+    assert_eq!(flags.get("g.asu"), Some(&1.0));
     assert!(!evaluate_flag_expression(&mut flags, "danger()"));
+    assert!(!evaluate_flag_expression(&mut flags, "f.=1"));
+}
+
+#[test]
+fn evaluates_artemis_route_conditions() {
+    let flags = HashMap::from([
+        ("f.hiy".to_owned(), 1.0),
+        ("f.kan".to_owned(), 2.0),
+        ("f.select_kyotu_25".to_owned(), 1.0),
+    ]);
+
+    assert!(evaluate_flag_condition(&flags, "f.hiy>=1"));
+    assert!(evaluate_flag_condition(
+        &flags,
+        "f.kan>=2&&f.select_kyotu_25==1"
+    ));
+    assert!(evaluate_flag_condition(&flags, "f.missing==0"));
+    assert!(evaluate_flag_condition(&flags, "f.hiy==3||f.kan>=2"));
+    assert!(!evaluate_flag_condition(&flags, "f.hiy==3"));
+    assert!(!evaluate_flag_condition(&flags, "danger()"));
 }
 
 #[test]
@@ -356,37 +498,54 @@ fn deduplicates_warnings_per_script_and_feature() {
 
 #[test]
 fn collects_images_and_runtime_audio_from_current_script() {
-    let root = std::path::Path::new("original_unpackedgame_files");
+    let root = std::path::Path::new("unpacked_assets");
     if !root.is_dir() {
         return;
     }
     let assets = AssetSource::open(root).unwrap();
     let script = crate::ast::Script::load_source(
-            r#"ast={{{"bg",file="bg001",path=":bg/"},{"fg",file="hiy_noa0500",face="a0010",path=":fg/hiy/no/",mode=3},{"bgm",file="bgm01"},{"se",file="se01"}}},text={},label={}"#,
+            r#"ast={{{"bg",file="bg001",path=":bg/"},{"fgf",frame="frame_ctr",ch="妃愛",bg="bg005_c",bgpx=":bg/",mode=3},{"fg",file="hiy_noa0500",face="a0010",path=":fg/hiy/no/",mode=3},{"bgm",file="bgm01"},{"se",file="se01"}}},text={},label={}"#,
             "preload-test",
         )
         .unwrap();
 
     let preload = script_preload_assets(&assets, &script);
     assert!(preload.images.iter().all(|path| assets.contains(path)));
+    assert!(
+        preload
+            .images
+            .iter()
+            .any(|path| path == "image/bg/bg005_c.png")
+    );
+    assert!(
+        preload
+            .images
+            .iter()
+            .any(|path| path == "image/mask/frame_ctr.png")
+    );
+    assert!(
+        preload
+            .images
+            .iter()
+            .any(|path| path == "image/sys/frame_ctr.png")
+    );
     assert!(preload.sounds.iter().all(|path| assets.contains(path)));
 }
 
 #[test]
-fn resolves_opening_movie_alias() {
-    let root = std::path::Path::new("original_unpackedgame_files");
-    if root.is_dir() {
-        let assets = AssetSource::open(root).unwrap();
-        assert_eq!(
-            resolve_movie_key(&assets, "op").as_deref(),
-            Some("movie/mb/omt2rs7.mp4")
-        );
-    }
+fn resolves_opening_movie_alias_from_loose_movie_directory() {
+    let root = std::path::Path::new(".");
+    let assets = AssetSource::open(root).unwrap();
+    let movie = resolve_movie_path(&assets, "op").unwrap();
+    assert_eq!(
+        movie.strip_prefix(root).unwrap(),
+        std::path::Path::new("movie/mb/omt2rs7.mp4")
+    );
 }
 
 #[test]
 fn reads_staff_roll_timing_from_sli_labels() {
-    let root = std::path::Path::new("original_unpackedgame_files");
+    let root = std::path::Path::new("unpacked_assets");
     if root.is_dir() {
         let assets = AssetSource::open(root).unwrap();
         let duration = staff_roll_duration(&assets, "bgm_hiy").unwrap();

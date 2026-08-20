@@ -21,7 +21,6 @@ enum AssetSourceKind {
     Archives {
         archives: Vec<RefCell<Archive>>,
         entries: HashMap<String, ArchiveEntry>,
-        cache_dir: PathBuf,
     },
 }
 
@@ -79,20 +78,9 @@ impl AssetSource {
         }
 
         let parent = effective_parent(&base);
-        let stem = base
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("root.pfs");
-        let cache_dir = std::env::temp_dir()
-            .join("artemis-ast-runtime")
-            .join(format!("{}-{}", stem, std::process::id()));
 
         Ok(Self(Rc::new(AssetSourceInner {
-            kind: AssetSourceKind::Archives {
-                archives,
-                entries,
-                cache_dir,
-            },
+            kind: AssetSourceKind::Archives { archives, entries },
             save_path: parent.join("rust_savedata.json"),
         })))
     }
@@ -178,20 +166,9 @@ impl AssetSource {
         &self.0.save_path
     }
 
-    pub fn materialize(&self, path: &str) -> Result<PathBuf> {
-        match &self.0.kind {
-            AssetSourceKind::Directory(root) => Ok(root.join(native_path(path))),
-            AssetSourceKind::Archives { cache_dir, .. } => {
-                let output = cache_dir.join(native_path(path));
-                if !output.is_file() {
-                    if let Some(parent) = output.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&output, self.read(path)?)?;
-                }
-                Ok(output)
-            }
-        }
+    /// Resolves a loose asset beside the active directory or PFS archive set.
+    pub fn external_path(&self, path: &str) -> PathBuf {
+        effective_parent(&self.0.save_path).join(native_path(path))
     }
 
     pub fn description(&self) -> String {

@@ -120,6 +120,111 @@ pub(super) fn apply_foreground_to(
     }
 }
 
+pub(super) fn framed_foreground_from_command(
+    command: &Command,
+    now: f64,
+) -> Option<FramedForeground> {
+    if command.integer("mode") == Some(-1) {
+        return None;
+    }
+    let frame = command.string("frame").unwrap_or("frame_rt");
+    frame_center_x(frame)?;
+    let entry_x = match command.string("disp").unwrap_or("none") {
+        "出左" => 80.0,
+        "出右" => -80.0,
+        _ => 0.0,
+    };
+    Some(FramedForeground {
+        frame: frame.to_owned(),
+        character: command.string("ch").map(str::to_owned),
+        background_file: command.string("bg").unwrap_or("frame_bg").to_owned(),
+        background_path: command
+            .string("bgpx")
+            .unwrap_or_else(|| {
+                if command.string("bg").is_some() {
+                    ":bg/"
+                } else {
+                    ":fgf/"
+                }
+            })
+            .to_owned(),
+        foreground: None,
+        started: now,
+        duration: command.number("time").unwrap_or(250.0).max(1.0) / 1000.0,
+        entry_x,
+    })
+}
+
+pub(super) fn apply_framed_foreground_to(
+    framed: &mut Vec<FramedForeground>,
+    foregrounds: &mut Vec<Layer>,
+    command: &Command,
+    now: f64,
+) -> bool {
+    let frame = command.string("frame").unwrap_or("frame_rt");
+    if command.integer("mode") == Some(-1) {
+        let characters = framed
+            .iter()
+            .filter(|item| item.frame == frame)
+            .filter_map(|item| item.character.clone())
+            .collect::<HashSet<_>>();
+        let changed = framed.iter().any(|item| item.frame == frame);
+        framed.retain(|item| item.frame != frame);
+        foregrounds.retain(|layer| {
+            layer
+                .character
+                .as_ref()
+                .is_none_or(|character| !characters.contains(character))
+        });
+        return changed;
+    }
+    let Some(new_frame) = framed_foreground_from_command(command, now) else {
+        return false;
+    };
+    if let Some(existing) = framed.iter_mut().find(|item| item.frame == frame) {
+        *existing = new_frame;
+    } else {
+        framed.push(new_frame);
+    }
+    true
+}
+
+pub(super) fn attach_foreground_to_frame(
+    framed: &mut [FramedForeground],
+    foregrounds: &mut Vec<Layer>,
+    character: &str,
+) -> bool {
+    let Some(frame) = framed
+        .iter_mut()
+        .find(|frame| frame.character.as_deref() == Some(character))
+    else {
+        return false;
+    };
+    let Some(index) = foregrounds
+        .iter()
+        .position(|layer| layer.character.as_deref() == Some(character))
+    else {
+        return false;
+    };
+    let mut layer = foregrounds.remove(index);
+    layer.x += frame_center_x(&frame.frame).unwrap_or(STAGE_W / 2.0) - STAGE_W / 2.0;
+    frame.foreground = Some(layer);
+    true
+}
+
+pub(super) fn frame_center_x(frame: &str) -> Option<f32> {
+    match frame {
+        "frame_ctr" => Some(960.0),
+        "frame_rts" => Some(1100.0),
+        _ => None,
+    }
+}
+
+pub(super) fn framed_foreground_offset(frame: &FramedForeground, now: f64) -> f32 {
+    let progress = ((now - frame.started) / frame.duration).clamp(0.0, 1.0) as f32;
+    frame.entry_x * (1.0 - progress)
+}
+
 pub(super) fn message_portrait_path(path: &str) -> String {
     path.replace(":fg", ":fa")
         .replace("/no/", "/fa/")
@@ -179,28 +284,74 @@ pub(super) fn warning_is_new(warnings: &mut HashSet<String>, script: &str, key: 
 
 pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Vec2 {
     let progress = ((now - animation.started) / animation.duration).clamp(0.0, 1.0) as f32;
-    let pulse = (progress * std::f32::consts::PI).sin();
+    let size = animation.size;
     match animation.action.as_str() {
-        "びっくり" | "ジャンプ" => vec2(0.0, -animation.size * pulse),
-        "おじぎ" => vec2(0.0, animation.size * pulse),
+        "びっくり" | "ジャンプ" => {
+            vec2(0.0, sample_keyframes(progress, &[0.0, -size, 0.0]))
+        }
+        "おじぎ" => vec2(
+            0.0,
+            sample_timed_keyframes(
+                progress,
+                &[(0.0, 0.0), (0.4, size), (0.7, size * 0.95), (1.0, 0.0)],
+            ),
+        ),
         "うなづく" => vec2(
             0.0,
-            animation.size * (progress * 2.0 * std::f32::consts::PI).sin().abs(),
+            sample_timed_keyframes(
+                progress,
+                &[(0.0, 0.0), (0.5, size), (0.75, 5.0), (1.0, 0.0)],
+            ),
         ),
         "うんうん" => vec2(
             0.0,
-            animation.size * (progress * 4.0 * std::f32::consts::PI).sin().abs(),
+            sample_keyframes(progress, &[0.0, size, 0.0, size, 0.0]),
         ),
         "いいえ" => vec2(
-            animation.size * (progress * 3.0 * std::f32::consts::PI).sin(),
+            sample_keyframes(progress, &[0.0, -size, size, -size, 0.0]),
             0.0,
         ),
-        "quake" | "縦揺れ" => vec2(
+        "縦揺れ" => {
+            let reduced = (size * 0.75).ceil();
+            vec2(
+                0.0,
+                sample_keyframes(
+                    progress,
+                    &[
+                        0.0, size, -size, size, -size, reduced, -reduced, reduced, -reduced, 0.0,
+                    ],
+                ),
+            )
+        }
+        "quake" => vec2(
             0.0,
-            animation.size * (progress * 10.0 * std::f32::consts::PI).sin() * (1.0 - progress),
+            size * (progress * 10.0 * std::f32::consts::PI).sin() * (1.0 - progress),
         ),
         _ => Vec2::ZERO,
     }
+}
+
+fn sample_keyframes(progress: f32, values: &[f32]) -> f32 {
+    let step = 1.0 / (values.len() - 1) as f32;
+    let timed = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| (index as f32 * step, *value))
+        .collect::<Vec<_>>();
+    sample_timed_keyframes(progress, &timed)
+}
+
+fn sample_timed_keyframes(progress: f32, values: &[(f32, f32)]) -> f32 {
+    for window in values.windows(2) {
+        let [(start_time, start), (end_time, end)] = window else {
+            continue;
+        };
+        if progress <= *end_time {
+            let local = ((progress - start_time) / (end_time - start_time)).clamp(0.0, 1.0);
+            return start + (end - start) * local;
+        }
+    }
+    values.last().map_or(0.0, |(_, value)| *value)
 }
 
 pub(super) fn quake_offset(effect: QuakeEffect, now: f64) -> Option<Vec2> {
@@ -252,6 +403,57 @@ pub(super) fn parse_hex_color(value: &str) -> Color {
     Color::from_rgba((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8, 255)
 }
 
+fn is_flag_name(value: &str) -> bool {
+    matches!(value.get(..2), Some("f.") | Some("g."))
+        && !value[2..].is_empty()
+        && value[2..]
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn flag_value(flags: &HashMap<String, f64>, value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .or_else(|| is_flag_name(value).then(|| flags.get(value).copied().unwrap_or(0.0)))
+}
+
+pub(super) fn evaluate_flag_condition(flags: &HashMap<String, f64>, expression: &str) -> bool {
+    let compact: String = expression
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    compact.split("||").any(|alternative| {
+        !alternative.is_empty()
+            && alternative.split("&&").all(|comparison| {
+                ["==", "!=", ">=", "<=", ">", "<"]
+                    .into_iter()
+                    .find_map(|operator| {
+                        comparison.split_once(operator).map(|(left, right)| {
+                            let Some(left) = flag_value(flags, left) else {
+                                return false;
+                            };
+                            let Some(right) = flag_value(flags, right) else {
+                                return false;
+                            };
+                            match operator {
+                                "==" => left == right,
+                                "!=" => left != right,
+                                ">=" => left >= right,
+                                "<=" => left <= right,
+                                ">" => left > right,
+                                "<" => left < right,
+                                _ => unreachable!(),
+                            }
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        flag_value(flags, comparison).is_some_and(|value| value != 0.0)
+                    })
+            })
+    })
+}
+
 pub(super) fn evaluate_flag_expression(flags: &mut HashMap<String, f64>, expression: &str) -> bool {
     let compact: String = expression
         .chars()
@@ -260,20 +462,16 @@ pub(super) fn evaluate_flag_expression(flags: &mut HashMap<String, f64>, express
     let Some((target, source)) = compact.split_once('=') else {
         return false;
     };
-    if !target.starts_with("f.")
-        || !target[2..]
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '_')
-    {
+    if !is_flag_name(target) {
         return false;
     }
-    let value = if let Ok(value) = source.parse::<f64>() {
+    let value = if let Some(value) = flag_value(flags, source) {
         value
     } else if let Some((name, delta)) = source.rsplit_once('+') {
         if name != target {
             return false;
         }
-        let Ok(delta) = delta.parse::<f64>() else {
+        let Some(delta) = flag_value(flags, delta) else {
             return false;
         };
         flags.get(target).copied().unwrap_or(0.0) + delta
@@ -281,7 +479,7 @@ pub(super) fn evaluate_flag_expression(flags: &mut HashMap<String, f64>, express
         if name != target {
             return false;
         }
-        let Ok(delta) = delta.parse::<f64>() else {
+        let Some(delta) = flag_value(flags, delta) else {
             return false;
         };
         flags.get(target).copied().unwrap_or(0.0) - delta

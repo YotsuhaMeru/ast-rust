@@ -2,12 +2,8 @@ use super::*;
 
 impl Engine {
     pub(super) async fn play_movie(&mut self, file: &str) {
-        let Some(key) = resolve_movie_key(&self.assets, file) else {
+        let Some(path) = resolve_movie_path(&self.assets, file) else {
             self.status = format!("Movie asset not found: {file}");
-            return;
-        };
-        let Ok(path) = self.assets.materialize(&key) else {
-            self.status = format!("Failed to prepare movie asset: {file}");
             return;
         };
         self.stop_all_audio();

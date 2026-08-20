@@ -18,7 +18,7 @@ pub(super) struct MovieDecoder {
     pub(super) frames: Receiver<Vec<u8>>,
 }
 
-pub(super) fn resolve_movie_key(assets: &AssetSource, logical_name: &str) -> Option<String> {
+pub(super) fn resolve_movie_path(assets: &AssetSource, logical_name: &str) -> Option<PathBuf> {
     let physical_name = match logical_name {
         "op" => "omt2rs7",
         other => other,
@@ -26,7 +26,8 @@ pub(super) fn resolve_movie_key(assets: &AssetSource, logical_name: &str) -> Opt
     ["mp4", "ogv"]
         .into_iter()
         .map(|extension| format!("movie/mb/{physical_name}.{extension}"))
-        .find(|path| assets.contains(path))
+        .map(|path| assets.external_path(&path))
+        .find(|path| path.is_file())
 }
 
 fn multimedia_tool_candidates(name: &str) -> Vec<PathBuf> {

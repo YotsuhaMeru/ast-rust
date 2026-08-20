@@ -42,6 +42,9 @@ impl Engine {
         for layer in &self.foregrounds {
             self.collect_layer_image_keys(layer, keys);
         }
+        for frame in &self.framed_foregrounds {
+            self.collect_framed_foreground_image_keys(frame, keys);
+        }
         if let Some(portrait) = &self.active_portrait {
             self.collect_portrait_image_keys(portrait, keys);
         }
@@ -54,6 +57,9 @@ impl Engine {
             }
             for layer in &transition.source.foregrounds {
                 self.collect_layer_image_keys(layer, keys);
+            }
+            for frame in &transition.source.framed_foregrounds {
+                self.collect_framed_foreground_image_keys(frame, keys);
             }
         }
     }
@@ -84,6 +90,25 @@ impl Engine {
             && let Some(key) = self.resolve_image(face, &layer.path)
         {
             keys.insert(key);
+        }
+    }
+
+    pub(super) fn collect_framed_foreground_image_keys(
+        &self,
+        frame: &FramedForeground,
+        keys: &mut HashSet<String>,
+    ) {
+        if let Some(key) = self.resolve_image(&frame.background_file, &frame.background_path) {
+            keys.insert(key);
+        }
+        if let Some(key) = self.resolve_image(&frame.frame, ":mask/") {
+            keys.insert(key);
+        }
+        if let Some(key) = self.resolve_image(&frame.frame, ":fgf/") {
+            keys.insert(key);
+        }
+        if let Some(layer) = &frame.foreground {
+            self.collect_layer_image_keys(layer, keys);
         }
     }
 
@@ -324,6 +349,20 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                             add_image(face, path);
                         }
                     }
+                }
+                "fgf" if command.integer("mode") != Some(-1) => {
+                    let frame = command.string("frame").unwrap_or("frame_rt");
+                    add_image(frame, ":mask/");
+                    add_image(frame, ":fgf/");
+                    let file = command.string("bg").unwrap_or("frame_bg");
+                    let path = command.string("bgpx").unwrap_or_else(|| {
+                        if command.string("bg").is_some() {
+                            ":bg/"
+                        } else {
+                            ":fgf/"
+                        }
+                    });
+                    add_image(file, path);
                 }
                 "bgm" => {
                     if command.integer("stop") != Some(1)

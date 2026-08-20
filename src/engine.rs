@@ -21,14 +21,16 @@ use self::{
         parse_image_animation, png_position, stage_camera, viewport,
     },
     media::{
-        MOVIE_FRAME_BYTES, movie_finished, resolve_movie_key, spawn_movie_audio,
+        MOVIE_FRAME_BYTES, movie_finished, resolve_movie_path, spawn_movie_audio,
         spawn_movie_decoder, staff_image_parts, staff_roll_duration, staff_roll_spec,
     },
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        background_layer_from_command, draw_color_tone, evaluate_flag_expression, flash_color,
-        foreground_changes_composition, layer_animation_offset, message_portrait_file,
-        message_portrait_path, parse_hex_color, quake_offset, unsupported_warning, warning_is_new,
+        apply_framed_foreground_to, attach_foreground_to_frame, background_layer_from_command,
+        draw_color_tone, evaluate_flag_condition, evaluate_flag_expression, flash_color,
+        foreground_changes_composition, framed_foreground_offset, layer_animation_offset,
+        message_portrait_file, message_portrait_path, parse_hex_color, quake_offset,
+        unsupported_warning, warning_is_new,
     },
     script::{load_script, normalize_script_name, settings_path},
     settings::Settings,
@@ -42,6 +44,7 @@ use macroquad::{
     audio::{
         PlaySoundParams, Sound, load_sound_from_bytes, play_sound, set_sound_volume, stop_sound,
     },
+    miniquad::{BlendFactor, BlendState, BlendValue, Equation, PipelineParams},
     prelude::*,
 };
 use serde::{Deserialize, Serialize};
@@ -62,10 +65,20 @@ const MAX_PRELOAD_WORKERS: usize = 4;
 struct SaveData {
     script: String,
     block: usize,
+    #[serde(default)]
+    command: usize,
     background: Option<String>,
     #[serde(default)]
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<(i64, String, Option<String>)>,
+    #[serde(default)]
+    framed_foregrounds: Vec<FramedForeground>,
+    #[serde(default)]
+    flags: HashMap<String, f64>,
+    #[serde(default)]
+    save_title: String,
+    #[serde(default)]
+    unlocked_scenes: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -93,7 +106,7 @@ struct ImageAnimation {
     frame_seconds: f64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct Layer {
     id: i64,
     character: Option<String>,
@@ -102,6 +115,18 @@ struct Layer {
     path: String,
     x: f32,
     y: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct FramedForeground {
+    frame: String,
+    character: Option<String>,
+    background_file: String,
+    background_path: String,
+    foreground: Option<Layer>,
+    started: f64,
+    duration: f64,
+    entry_x: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +168,7 @@ struct SceneSnapshot {
     background: Option<String>,
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<Layer>,
+    framed_foregrounds: Vec<FramedForeground>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +190,9 @@ struct Choice {
     text: String,
     target_file: Option<String>,
     target_label: Option<String>,
+    expression: Option<String>,
+    condition: Option<String>,
+    number: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -244,6 +273,9 @@ pub struct Engine {
     background: Option<String>,
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<Layer>,
+    framed_foregrounds: Vec<FramedForeground>,
+    frame_render_target: Option<RenderTarget>,
+    frame_mask_material: Option<Material>,
     portrait_candidates: HashMap<String, MessagePortrait>,
     active_portrait: Option<MessagePortrait>,
     layer_animations: Vec<LayerAnimation>,
@@ -254,6 +286,7 @@ pub struct Engine {
     color_tone: Option<ColorTone>,
     flags: HashMap<String, f64>,
     save_title: String,
+    unlocked_scenes: HashSet<String>,
     dialogue: Option<Dialogue>,
     choices: Vec<Choice>,
     pending_choices: Vec<Choice>,
@@ -301,6 +334,9 @@ impl Engine {
             background: None,
             background_layers: Vec::new(),
             foregrounds: Vec::new(),
+            framed_foregrounds: Vec::new(),
+            frame_render_target: None,
+            frame_mask_material: None,
             portrait_candidates: HashMap::new(),
             active_portrait: None,
             layer_animations: Vec::new(),
@@ -311,6 +347,7 @@ impl Engine {
             color_tone: None,
             flags: HashMap::new(),
             save_title: String::new(),
+            unlocked_scenes: HashSet::new(),
             dialogue: None,
             choices: Vec::new(),
             pending_choices: Vec::new(),

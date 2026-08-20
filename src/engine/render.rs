@@ -1,5 +1,30 @@
 use super::*;
 
+const FRAME_MASK_VERTEX: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
+varying lowp vec2 uv;
+varying lowp vec4 color;
+uniform mat4 Model;
+uniform mat4 Projection;
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1.0);
+    uv = texcoord;
+    color = color0;
+}"#;
+
+const FRAME_MASK_FRAGMENT: &str = r#"#version 100
+varying lowp vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+uniform sampler2D FrameMask;
+void main() {
+    lowp vec4 source = texture2D(Texture, uv) * color;
+    lowp float mask = texture2D(FrameMask, uv).r;
+    gl_FragColor = vec4(source.rgb, source.a * mask);
+}"#;
+
 impl Engine {
     async fn draw_background_layers(
         &mut self,
@@ -32,11 +57,115 @@ impl Engine {
         }
     }
 
+    async fn draw_framed_foregrounds(&mut self, frames: &[FramedForeground], now: f64, alpha: f32) {
+        if frames.is_empty() {
+            return;
+        }
+        let target = self
+            .frame_render_target
+            .get_or_insert_with(|| render_target(STAGE_W as u32, STAGE_H as u32))
+            .clone();
+        target.texture.set_filter(FilterMode::Linear);
+        if self.frame_mask_material.is_none() {
+            let pipeline_params = PipelineParams {
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            };
+            self.frame_mask_material = load_material(
+                ShaderSource::Glsl {
+                    vertex: FRAME_MASK_VERTEX,
+                    fragment: FRAME_MASK_FRAGMENT,
+                },
+                MaterialParams {
+                    textures: vec!["FrameMask".to_owned()],
+                    pipeline_params,
+                    ..Default::default()
+                },
+            )
+            .ok();
+        }
+        let Some(material) = self.frame_mask_material.clone() else {
+            return;
+        };
+
+        for frame in frames {
+            let mut target_camera = stage_camera();
+            target_camera.render_target = Some(target.clone());
+            set_camera(&target_camera);
+            clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+            if let Some(key) = self.resolve_image(&frame.background_file, &frame.background_path)
+                && let Some(texture) = self.texture(&key).await
+            {
+                draw_texture_ex(
+                    &texture,
+                    0.0,
+                    0.0,
+                    WHITE,
+                    DrawTextureParams {
+                        dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                        ..Default::default()
+                    },
+                );
+            }
+            if let Some(layer) = &frame.foreground
+                && let Some(body_key) = self.resolve_image(&layer.file, &layer.path)
+            {
+                let body_position = self.image_position(&body_key);
+                let position = body_position + vec2(layer.x, layer.y);
+                if let Some(texture) = self.texture(&body_key).await {
+                    draw_texture(&texture, position.x, position.y, WHITE);
+                }
+                if let Some(face) = &layer.face
+                    && let Some(face_key) = self.resolve_image(face, &layer.path)
+                {
+                    let face_position = self.image_position(&face_key);
+                    let position = position + face_position - body_position;
+                    if let Some(texture) = self.texture(&face_key).await {
+                        draw_texture(&texture, position.x, position.y, WHITE);
+                    }
+                }
+            }
+
+            set_camera(&stage_camera());
+            let Some(mask_key) = self.resolve_image(&frame.frame, ":mask/") else {
+                continue;
+            };
+            let Some(mask) = self.texture(&mask_key).await else {
+                continue;
+            };
+            material.set_texture("FrameMask", mask);
+            gl_use_material(&material);
+            let x = framed_foreground_offset(frame, now);
+            draw_texture_ex(
+                &target.texture,
+                x,
+                0.0,
+                Color::new(1.0, 1.0, 1.0, alpha),
+                DrawTextureParams {
+                    dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                    flip_y: true,
+                    ..Default::default()
+                },
+            );
+            gl_use_default_material();
+            if let Some(frame_key) = self.resolve_image(&frame.frame, ":fgf/")
+                && let Some(texture) = self.texture(&frame_key).await
+            {
+                draw_texture(&texture, x, 0.0, Color::new(1.0, 1.0, 1.0, alpha));
+            }
+        }
+    }
+
     pub(super) async fn draw_scene(
         &mut self,
         background: Option<String>,
         layers: Vec<Layer>,
         background_layers: Vec<ImageLayer>,
+        framed_foregrounds: Vec<FramedForeground>,
         now: f64,
         alpha: f32,
     ) {
@@ -85,6 +214,8 @@ impl Engine {
         }
         self.draw_background_layers(&background_layers, true, now, alpha)
             .await;
+        self.draw_framed_foregrounds(&framed_foregrounds, now, alpha)
+            .await;
     }
 
     pub(super) async fn draw(&mut self, view: Viewport, font: Option<&Font>) {
@@ -112,6 +243,7 @@ impl Engine {
                 source.background,
                 source.foregrounds,
                 source.background_layers,
+                source.framed_foregrounds,
                 now,
                 1.0,
             )
@@ -120,6 +252,7 @@ impl Engine {
                 self.background.clone(),
                 self.foregrounds.clone(),
                 self.background_layers.clone(),
+                self.framed_foregrounds.clone(),
                 now,
                 progress,
             )
@@ -130,6 +263,7 @@ impl Engine {
                 self.background.clone(),
                 self.foregrounds.clone(),
                 self.background_layers.clone(),
+                self.framed_foregrounds.clone(),
                 now,
                 1.0,
             )
@@ -248,10 +382,22 @@ impl Engine {
                 let selected = choice.clone();
                 self.choices.clear();
                 self.wait = WaitState::None;
+                if let Some(expression) = selected.expression.as_deref()
+                    && !evaluate_flag_expression(&mut self.flags, expression)
+                {
+                    self.status = format!("Unsupported choice expression: {expression}");
+                }
                 if let Some(file) = selected.target_file {
-                    let _ = self.switch_script(&file, None).await;
+                    if let Err(error) = self
+                        .switch_script(&file, selected.target_label.as_deref())
+                        .await
+                    {
+                        self.status = format!("Failed to open choice destination: {error}");
+                    }
                 } else if let Some(label) = selected.target_label {
                     self.jump_label(&label);
+                } else {
+                    self.flags.insert("f.s".to_owned(), selected.number as f64);
                 }
                 break;
             }

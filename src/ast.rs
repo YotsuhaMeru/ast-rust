@@ -295,6 +295,12 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
                             });
                         }
                     }
+                    Some("gaiji") => {
+                        if let Some(text) = table.string("text") {
+                            output.push_str(text);
+                            *character_count += text.chars().count();
+                        }
+                    }
                     _ => {
                         for item in &table.array {
                             append(
@@ -364,6 +370,18 @@ mod tests {
             }]
         );
         assert_eq!(line.voice_file.as_deref(), Some("fem_kan_1"));
+    }
+
+    #[test]
+    fn converts_gaiji_to_visible_text() {
+        let root = parse_document(
+            r#"ast={{{"text"},lang="lang_00000"},text={[1]={ja={{"番号",{"gaiji",text="①"},{"gaiji",text="②"}}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+
+        assert_eq!(line.text, "番号①②");
     }
 
     #[test]

@@ -28,6 +28,8 @@ impl Engine {
             self.auto = false;
             if self.skip {
                 self.stop_voice();
+                self.stop_all_effects();
+                self.quake = None;
             }
         }
         if is_key_pressed(KeyCode::H) {
@@ -299,6 +301,7 @@ impl Engine {
                         self.background = Some(background);
                         self.background_layers.clear();
                         self.foregrounds.clear();
+                        self.framed_foregrounds.clear();
                     } else if animation.is_some() {
                         self.status =
                             format!("Animated background requires a layer id: {path}{file}");
@@ -311,6 +314,25 @@ impl Engine {
                     self.begin_image_transition();
                 }
                 self.apply_foreground(&command);
+                if let Some(character) = command.string("ch") {
+                    attach_foreground_to_frame(
+                        &mut self.framed_foregrounds,
+                        &mut self.foregrounds,
+                        character,
+                    );
+                }
+            }
+            "fgf" => {
+                self.begin_image_transition();
+                if !apply_framed_foreground_to(
+                    &mut self.framed_foregrounds,
+                    &mut self.foregrounds,
+                    &command,
+                    get_time(),
+                ) && command.integer("mode") != Some(-1)
+                {
+                    self.warn_unsupported(&command);
+                }
             }
             "fgact" => self.start_foreground_animation(&command),
             "quake" => self.start_quake(&command),
@@ -342,6 +364,18 @@ impl Engine {
                 {
                     self.warn_unsupported(&command);
                 }
+            }
+            "sceneend" => {
+                if let Some(scene) = command.string("file").or_else(|| command.string("0")) {
+                    self.unlocked_scenes.insert(scene.to_owned());
+                }
+            }
+            // The native command opens optional post-route UI. This runtime does not
+            // implement that system UI, but must honor its condition and continue.
+            "exdlg" => {
+                let _enabled = command
+                    .string("cond")
+                    .is_none_or(|condition| evaluate_flag_condition(&self.flags, condition));
             }
             "savetitle" => {
                 self.save_title = command
@@ -382,7 +416,9 @@ impl Engine {
                     } else {
                         self.stop_effect(id);
                     }
-                } else if let Some(file) = command.string("file") {
+                } else if !self.skip
+                    && let Some(file) = command.string("file")
+                {
                     let looped = command.integer("loop") == Some(1);
                     let volume = command
                         .number("vol")
@@ -416,18 +452,36 @@ impl Engine {
                         text: caption,
                         target_file: file,
                         target_label: label,
+                        expression: command.string("exp").map(str::to_owned),
+                        condition: command.string("cond").map(str::to_owned),
+                        number: choice_index + 1,
                     });
                 } else if !self.pending_choices.is_empty() {
-                    self.choices = std::mem::take(&mut self.pending_choices);
-                    self.wait = WaitState::Choice;
-                    return Ok(true);
+                    self.choices = std::mem::take(&mut self.pending_choices)
+                        .into_iter()
+                        .filter(|choice| {
+                            choice.condition.as_deref().is_none_or(|condition| {
+                                evaluate_flag_condition(&self.flags, condition)
+                            })
+                        })
+                        .collect();
+                    if !self.choices.is_empty() {
+                        self.wait = WaitState::Choice;
+                        return Ok(true);
+                    }
                 }
             }
             "excall" | "selback" => {
                 if command.name == "excall"
-                    && let Some(file) = command.string("file")
+                    && command
+                        .string("cond")
+                        .is_none_or(|condition| evaluate_flag_condition(&self.flags, condition))
                 {
-                    self.switch_script(file, None).await?;
+                    if let Some(file) = command.string("file") {
+                        self.switch_script(file, command.string("label")).await?;
+                    } else if let Some(label) = command.string("label") {
+                        self.jump_label(label);
+                    }
                 }
             }
             "jump" => {
@@ -485,25 +539,16 @@ impl Engine {
             return;
         }
         let action = command.string("act").unwrap_or("quake");
-        let default_time = match action {
-            "びっくり" | "うなづく" | "いいえ" => 120.0,
-            "うんうん" => 400.0,
-            "ジャンプ" => 300.0,
-            "おじぎ" => 1_800.0,
-            "quake" | "縦揺れ" => 450.0,
-            _ => {
-                self.warn_unsupported(command);
-                return;
-            }
+        if matches!(action, "停止" | "stopact") {
+            self.layer_animations.retain(|animation| animation.id != id);
+            return;
+        }
+        let Some((default_time, default_size)) = foreground_animation_defaults(action) else {
+            self.warn_unsupported(command);
+            return;
         };
-        let default_size = match action {
-            "びっくり" => 15.0,
-            "ジャンプ" | "おじぎ" => 20.0,
-            "うなづく" => 10.0,
-            "うんうん" | "いいえ" => 12.0,
-            _ => 8.0,
-        };
-        let duration = command.number("time").unwrap_or(default_time).max(1.0) / 1000.0;
+        let segment_time = command.number("time").unwrap_or(default_time).max(1.0);
+        let duration = foreground_animation_duration(action, segment_time) / 1000.0;
         self.layer_animations.retain(|animation| animation.id != id);
         self.layer_animations.push(LayerAnimation {
             id,
@@ -515,7 +560,7 @@ impl Engine {
     }
 
     pub(super) fn start_quake(&mut self, command: &Command) {
-        if command.integer("stop") == Some(1) {
+        if command.integer("stop") == Some(1) || self.skip {
             self.quake = None;
             return;
         }
@@ -549,6 +594,7 @@ impl Engine {
             background: self.background.clone(),
             background_layers: self.background_layers.clone(),
             foregrounds: self.foregrounds.clone(),
+            framed_foregrounds: self.framed_foregrounds.clone(),
         }
     }
 
@@ -633,4 +679,31 @@ impl Engine {
         self.schedule_current_script_preload();
         Ok(())
     }
+}
+
+pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> {
+    match action {
+        "びっくり" => Some((120.0, 15.0)),
+        "ジャンプ" => Some((300.0, 20.0)),
+        "おじぎ" => Some((600.0, 20.0)),
+        "うなづく" => Some((120.0, 10.0)),
+        "うんうん" => Some((100.0, 12.0)),
+        "いいえ" => Some((120.0, 12.0)),
+        "縦揺れ" => Some((50.0, 8.0)),
+        "quake" => Some((450.0, 8.0)),
+        _ => None,
+    }
+}
+
+pub(super) fn foreground_animation_duration(action: &str, segment_time: f64) -> f64 {
+    let multiplier = match action {
+        "びっくり" | "ジャンプ" => 2.0,
+        "おじぎ" => 2.5,
+        "うなづく" => 2.0,
+        "うんうん" => 4.0,
+        "いいえ" => 4.0,
+        "縦揺れ" => 9.0,
+        _ => 1.0,
+    };
+    segment_time * multiplier
 }

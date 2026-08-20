@@ -57,17 +57,28 @@ pub(super) fn stage_camera() -> Camera2D {
 }
 
 pub(super) fn image_base_path(tag_path: &str) -> String {
-    let logical = tag_path.trim_matches('/').trim_start_matches(':');
-    if logical == "sys" {
-        "image/sys".to_owned()
-    } else if logical == "ani" {
-        "image/anime".to_owned()
-    } else if let Some(path) = logical.strip_prefix("fa/") {
-        format!("image/fg/{path}")
-    } else if logical.starts_with("image/") {
-        logical.to_owned()
+    let logical = tag_path
+        .replace('\\', "/")
+        .trim_matches('/')
+        .trim_start_matches(':')
+        .to_owned();
+    if logical.starts_with("image/") {
+        return logical;
+    }
+    let (alias, suffix) = logical
+        .split_once('/')
+        .map_or((logical.as_str(), ""), |(alias, suffix)| (alias, suffix));
+    let directory = match alias {
+        "ani" => "anime",
+        "fa" => "fg",
+        "fgf" => "sys",
+        "hev" => "evmask",
+        _ => alias,
+    };
+    if suffix.is_empty() {
+        format!("image/{directory}")
     } else {
-        format!("image/{logical}")
+        format!("image/{directory}/{suffix}")
     }
 }
 
