@@ -1,0 +1,348 @@
+#[cfg(test)]
+use crate::parser::parse_file;
+use crate::parser::{Table, Value, parse_document};
+use anyhow::{Context, Result, bail};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::path::Path;
+
+#[derive(Debug, Clone, Default)]
+pub struct Script {
+    pub blocks: Vec<Block>,
+    pub dialogue: HashMap<usize, Dialogue>,
+    pub choices: HashMap<usize, Vec<String>>,
+    pub labels: HashMap<String, Position>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Block {
+    pub commands: Vec<Command>,
+    pub language_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Command {
+    pub name: String,
+    pub arguments: Table,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Dialogue {
+    pub speaker: String,
+    pub text: String,
+    pub ruby: Vec<Ruby>,
+    pub voice_file: Option<String>,
+    pub voice_character: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ruby {
+    pub start: usize,
+    pub end: usize,
+    pub reading: String,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Position {
+    pub block: usize,
+    pub command: usize,
+}
+
+impl Script {
+    #[cfg(test)]
+    pub fn load(path: &Path) -> Result<Self> {
+        let root = parse_file(path)?;
+        Self::from_table(&root)
+            .with_context(|| format!("invalid script structure in {}", path.display()))
+    }
+
+    pub fn load_source(source: &str, name: &str) -> Result<Self> {
+        let root = parse_document(source).with_context(|| format!("failed to parse {name}"))?;
+        Self::from_table(&root).with_context(|| format!("invalid script structure in {name}"))
+    }
+
+    pub fn from_table(root: &Table) -> Result<Self> {
+        let mut script = Self::default();
+        for value in &root.array {
+            let Value::Table(block_table) = value else {
+                continue;
+            };
+            let mut block = Block {
+                language_key: block_table.string("lang").map(str::to_owned),
+                ..Block::default()
+            };
+            for value in &block_table.array {
+                if let Some(command) = Command::from_value(value) {
+                    block.commands.push(command);
+                }
+            }
+            script.blocks.push(block);
+        }
+
+        if let Some(text_table) = root.table("text") {
+            for (index, value) in &text_table.indices {
+                if *index <= 0 {
+                    continue;
+                }
+                if let Some(dialogue) = Dialogue::from_value(value) {
+                    script.dialogue.insert(*index as usize, dialogue);
+                }
+                if let Some(choices) = choice_text_from_value(value) {
+                    script.choices.insert(*index as usize, choices);
+                }
+            }
+        }
+
+        if let Some(label_table) = root.table("label") {
+            for (name, value) in &label_table.fields {
+                let Value::Table(position) = value else {
+                    continue;
+                };
+                let block = position.integer("block").unwrap_or(1).max(1) as usize - 1;
+                let command = position.integer("label").unwrap_or(1).max(1) as usize - 1;
+                script
+                    .labels
+                    .insert(name.clone(), Position { block, command });
+            }
+        }
+        if script.blocks.is_empty() {
+            bail!("script contains no execution blocks");
+        }
+        Ok(script)
+    }
+
+    pub fn dialogue_for_key(&self, key: Option<&str>) -> Option<&Dialogue> {
+        self.dialogue.get(&text_index_for_key(key)?)
+    }
+
+    pub fn choices_for_key(&self, key: Option<&str>) -> Option<&[String]> {
+        self.choices
+            .get(&text_index_for_key(key)?)
+            .map(Vec::as_slice)
+    }
+}
+
+fn text_index_for_key(key: Option<&str>) -> Option<usize> {
+    key?.strip_prefix("lang_")?
+        .parse::<usize>()
+        .ok()?
+        .checked_add(1)
+}
+
+fn choice_text_from_value(value: &Value) -> Option<Vec<String>> {
+    let Value::Table(table) = value else {
+        return None;
+    };
+    let choices = table.table("select")?.table("ja")?;
+    let captions = choices
+        .array
+        .iter()
+        .filter_map(|value| match value {
+            Value::String(caption) => Some(caption.clone()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    (!captions.is_empty()).then_some(captions)
+}
+
+impl Command {
+    fn from_value(value: &Value) -> Option<Self> {
+        let Value::Table(table) = value else {
+            return None;
+        };
+        let name = match table.array.first()? {
+            Value::String(value) | Value::Identifier(value) => value.clone(),
+            _ => return None,
+        };
+        Some(Self {
+            name,
+            arguments: table.clone(),
+        })
+    }
+
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.arguments.string(key)
+    }
+
+    pub fn number(&self, key: &str) -> Option<f64> {
+        self.arguments.number(key)
+    }
+
+    pub fn integer(&self, key: &str) -> Option<i64> {
+        self.arguments.integer(key)
+    }
+}
+
+impl Dialogue {
+    fn from_value(value: &Value) -> Option<Self> {
+        let Value::Table(table) = value else {
+            return None;
+        };
+        let speaker = table
+            .table("name")
+            .and_then(|name| name.string("name"))
+            .unwrap_or_default()
+            .to_owned();
+        let (text, ruby) = table.table("ja").map(dialogue_text).unwrap_or_default();
+        let voice = table
+            .table("vo")
+            .and_then(|voices| voices.array.iter().find_map(Command::from_value));
+        Some(Self {
+            speaker,
+            text,
+            ruby,
+            voice_file: voice
+                .as_ref()
+                .and_then(|item| item.string("file"))
+                .map(str::to_owned),
+            voice_character: voice
+                .as_ref()
+                .and_then(|item| item.string("ch"))
+                .map(str::to_owned),
+        })
+    }
+}
+
+fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
+    #[derive(Debug)]
+    struct OpenRuby {
+        start: usize,
+        reading: String,
+    }
+
+    fn append(
+        value: &Value,
+        output: &mut String,
+        character_count: &mut usize,
+        open_ruby: &mut Option<OpenRuby>,
+        ruby: &mut Vec<Ruby>,
+    ) {
+        match value {
+            Value::String(text) => {
+                output.push_str(text);
+                *character_count += text.chars().count();
+            }
+            Value::Table(table) => {
+                let tag = table.array.first().and_then(|value| match value {
+                    Value::String(tag) | Value::Identifier(tag) => Some(tag.as_str()),
+                    _ => None,
+                });
+                match tag {
+                    Some("rt" | "rt2" | "br") => {
+                        output.push('\n');
+                        *character_count += 1;
+                    }
+                    Some("ruby") => {
+                        if let Some(reading) = table.string("text") {
+                            *open_ruby = Some(OpenRuby {
+                                start: *character_count,
+                                reading: reading.to_owned(),
+                            });
+                        }
+                    }
+                    Some("/ruby") => {
+                        if let Some(open) = open_ruby.take()
+                            && open.start < *character_count
+                        {
+                            ruby.push(Ruby {
+                                start: open.start,
+                                end: *character_count,
+                                reading: open.reading,
+                            });
+                        }
+                    }
+                    _ => {
+                        for item in &table.array {
+                            append(item, output, character_count, open_ruby, ruby);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut output = String::new();
+    let mut ruby = Vec::new();
+    let mut character_count = 0;
+    let mut open_ruby = None;
+    for value in &table.array {
+        append(
+            value,
+            &mut output,
+            &mut character_count,
+            &mut open_ruby,
+            &mut ruby,
+        );
+    }
+    (output, ruby)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_document;
+
+    #[test]
+    fn converts_blocks_and_dialogue() {
+        let root = parse_document(r#"ast={{{"text"},lang="lang_00000"},text={[1]={name={name="華乃"},ja={{"前半",{"rt2"},{"ruby",text="こうはん"},"後半",{"/ruby"}}},vo={{"vo",file="fem_kan_1",ch="kan"}}}},label={}}"#).unwrap();
+        let script = Script::from_table(&root).unwrap();
+        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+        assert_eq!(line.speaker, "華乃");
+        assert_eq!(line.text, "前半\n後半");
+        assert_eq!(
+            line.ruby,
+            vec![Ruby {
+                start: 3,
+                end: 5,
+                reading: "こうはん".to_owned(),
+            }]
+        );
+        assert_eq!(line.voice_file.as_deref(), Some("fem_kan_1"));
+    }
+
+    #[test]
+    fn converts_choice_captions() {
+        let root = parse_document(
+            r#"ast={{{"select",label="select01",text="select"},{"select",label="select02",text="select"},{"select",name="sample"},lang="lang_00000"},text={[1]={select={ja={"アテナイ式","スパルタ式"}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+
+        assert_eq!(
+            script.choices_for_key(Some("lang_00000")),
+            Some(["アテナイ式".to_owned(), "スパルタ式".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn extracts_choice_captions_from_supplied_common_route() {
+        let path = Path::new("original_unpackedgame_files/script/共通-29.ast");
+        if !path.is_file() {
+            return;
+        }
+        let script = Script::load(path).unwrap();
+
+        assert_eq!(
+            script.choices_for_key(Some("lang_00128")),
+            Some(["アテナイ式".to_owned(), "スパルタ式".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn parses_all_supplied_scripts() {
+        let directory = Path::new("original_unpackedgame_files/script");
+        if !directory.is_dir() {
+            return;
+        }
+        let mut count = 0;
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|value| value.to_str()) == Some("ast") {
+                Script::load(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
+                count += 1;
+            }
+        }
+        assert!(count >= 200, "expected the supplied AST corpus");
+    }
+}
