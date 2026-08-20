@@ -31,8 +31,16 @@ pub struct Dialogue {
     pub speaker: String,
     pub text: String,
     pub ruby: Vec<Ruby>,
+    pub font_spans: Vec<FontSpan>,
     pub voice_file: Option<String>,
     pub voice_character: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FontSpan {
+    pub start: usize,
+    pub end: usize,
+    pub scale: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,7 +191,7 @@ impl Dialogue {
             .and_then(|name| name.string("name"))
             .unwrap_or_default()
             .to_owned();
-        let (text, ruby) = table.table("ja").map(dialogue_text).unwrap_or_default();
+        let (text, ruby, font_spans) = table.table("ja").map(dialogue_text).unwrap_or_default();
         let voice = table
             .table("vo")
             .and_then(|voices| voices.array.iter().find_map(Command::from_value));
@@ -191,6 +199,7 @@ impl Dialogue {
             speaker,
             text,
             ruby,
+            font_spans,
             voice_file: voice
                 .as_ref()
                 .and_then(|item| item.string("file"))
@@ -203,11 +212,28 @@ impl Dialogue {
     }
 }
 
-fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
+fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
     #[derive(Debug)]
     struct OpenRuby {
         start: usize,
         reading: String,
+    }
+
+    #[derive(Debug)]
+    struct OpenFont {
+        start: usize,
+        scale: f32,
+    }
+
+    fn exfont_scale(size: &str) -> Option<f32> {
+        match size {
+            "f1" => Some(0.5),
+            "f2" => Some(0.75),
+            "f3" => Some(1.0),
+            "f4" => Some(1.5),
+            "f5" => Some(2.0),
+            _ => None,
+        }
     }
 
     fn append(
@@ -216,6 +242,8 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
         character_count: &mut usize,
         open_ruby: &mut Option<OpenRuby>,
         ruby: &mut Vec<Ruby>,
+        open_fonts: &mut Vec<OpenFont>,
+        font_spans: &mut Vec<FontSpan>,
     ) {
         match value {
             Value::String(text) => {
@@ -251,9 +279,33 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
                             });
                         }
                     }
+                    Some("exfont") => {
+                        if let Some(scale) = table.string("size").and_then(exfont_scale) {
+                            open_fonts.push(OpenFont {
+                                start: *character_count,
+                                scale,
+                            });
+                        } else if let Some(open) = open_fonts.pop()
+                            && open.start < *character_count
+                        {
+                            font_spans.push(FontSpan {
+                                start: open.start,
+                                end: *character_count,
+                                scale: open.scale,
+                            });
+                        }
+                    }
                     _ => {
                         for item in &table.array {
-                            append(item, output, character_count, open_ruby, ruby);
+                            append(
+                                item,
+                                output,
+                                character_count,
+                                open_ruby,
+                                ruby,
+                                open_fonts,
+                                font_spans,
+                            );
                         }
                     }
                 }
@@ -264,8 +316,10 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
 
     let mut output = String::new();
     let mut ruby = Vec::new();
+    let mut font_spans = Vec::new();
     let mut character_count = 0;
     let mut open_ruby = None;
+    let mut open_fonts = Vec::new();
     for value in &table.array {
         append(
             value,
@@ -273,9 +327,20 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>) {
             &mut character_count,
             &mut open_ruby,
             &mut ruby,
+            &mut open_fonts,
+            &mut font_spans,
         );
     }
-    (output, ruby)
+    for open in open_fonts {
+        if open.start < character_count {
+            font_spans.push(FontSpan {
+                start: open.start,
+                end: character_count,
+                scale: open.scale,
+            });
+        }
+    }
+    (output, ruby, font_spans)
 }
 
 #[cfg(test)]
@@ -299,6 +364,33 @@ mod tests {
             }]
         );
         assert_eq!(line.voice_file.as_deref(), Some("fem_kan_1"));
+    }
+
+    #[test]
+    fn converts_exfont_to_scaled_character_spans() {
+        let root = parse_document(
+            r#"ast={{{"text"},lang="lang_00000"},text={[1]={ja={{"「",{"exfont",size="f2"},"小声",{"exfont"},"」",{"exfont",size="f4"},"大声",{"exfont"}}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+
+        assert_eq!(line.text, "「小声」大声");
+        assert_eq!(
+            line.font_spans,
+            vec![
+                FontSpan {
+                    start: 1,
+                    end: 3,
+                    scale: 0.75,
+                },
+                FontSpan {
+                    start: 4,
+                    end: 6,
+                    scale: 1.5,
+                },
+            ]
+        );
     }
 
     #[test]

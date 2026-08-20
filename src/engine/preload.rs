@@ -1,0 +1,385 @@
+use super::*;
+
+impl Engine {
+    pub(super) fn schedule_current_script_preload(&mut self) {
+        self.preload_generation = self.preload_generation.wrapping_add(1);
+        let preload = script_preload_assets(&self.assets, &self.script);
+        let mut retained_images = preload.images.iter().cloned().collect::<HashSet<_>>();
+        self.collect_visible_image_keys(&mut retained_images);
+        let mut retained_sounds = preload.sounds.iter().cloned().collect::<HashSet<_>>();
+        self.collect_playing_sound_keys(&mut retained_sounds);
+
+        self.textures.retain(|key, _| retained_images.contains(key));
+        self.image_positions
+            .retain(|key, _| retained_images.contains(key));
+        self.sounds.retain(|key, _| retained_sounds.contains(key));
+
+        self.preload_queue.clear();
+        self.preload_queue.extend(
+            preload
+                .images
+                .into_iter()
+                .filter(|key| !self.textures.contains_key(key))
+                .map(PreloadItem::Image),
+        );
+        self.preload_queue.extend(
+            preload
+                .sounds
+                .into_iter()
+                .filter(|key| !self.sounds.contains_key(key))
+                .map(PreloadItem::Sound),
+        );
+        self.preload_total = self.preload_queue.len();
+    }
+
+    pub(super) fn collect_visible_image_keys(&self, keys: &mut HashSet<String>) {
+        if let Some(background) = &self.background {
+            keys.insert(background.clone());
+        }
+        for layer in &self.background_layers {
+            self.collect_background_layer_image_keys(layer, keys);
+        }
+        for layer in &self.foregrounds {
+            self.collect_layer_image_keys(layer, keys);
+        }
+        if let Some(portrait) = &self.active_portrait {
+            self.collect_portrait_image_keys(portrait, keys);
+        }
+        if let Some(transition) = &self.transition {
+            if let Some(background) = &transition.source.background {
+                keys.insert(background.clone());
+            }
+            for layer in &transition.source.background_layers {
+                self.collect_background_layer_image_keys(layer, keys);
+            }
+            for layer in &transition.source.foregrounds {
+                self.collect_layer_image_keys(layer, keys);
+            }
+        }
+    }
+
+    pub(super) fn collect_background_layer_image_keys(
+        &self,
+        layer: &ImageLayer,
+        keys: &mut HashSet<String>,
+    ) {
+        if layer.animation_frames.is_empty() {
+            if let Some(key) = self.resolve_image(&layer.file, &layer.path) {
+                keys.insert(key);
+            }
+        } else {
+            for frame in &layer.animation_frames {
+                if let Some(key) = self.resolve_image(frame, &layer.path) {
+                    keys.insert(key);
+                }
+            }
+        }
+    }
+
+    pub(super) fn collect_layer_image_keys(&self, layer: &Layer, keys: &mut HashSet<String>) {
+        if let Some(key) = self.resolve_image(&layer.file, &layer.path) {
+            keys.insert(key);
+        }
+        if let Some(face) = &layer.face
+            && let Some(key) = self.resolve_image(face, &layer.path)
+        {
+            keys.insert(key);
+        }
+    }
+
+    pub(super) fn collect_portrait_image_keys(
+        &self,
+        portrait: &MessagePortrait,
+        keys: &mut HashSet<String>,
+    ) {
+        if let Some(key) = self.resolve_image(&portrait.file, &portrait.path) {
+            keys.insert(key);
+        }
+        if let Some(face) = &portrait.face
+            && let Some(key) = self.resolve_image(face, &portrait.path)
+        {
+            keys.insert(key);
+        }
+    }
+
+    pub(super) fn collect_playing_sound_keys(&self, keys: &mut HashSet<String>) {
+        if let Some(bgm) = &self.bgm {
+            keys.insert(bgm.active_key.clone());
+            if let Some(continuation) = &bgm.continuation {
+                keys.insert(continuation.clone());
+            }
+        }
+        if let Some(voice) = &self.voice {
+            keys.insert(voice.clone());
+        }
+        keys.extend(self.loop_voices.values().cloned());
+        keys.extend(self.effects.values().cloned());
+    }
+
+    pub(super) async fn preload_next_asset(&mut self) {
+        while let Ok(result) = self.preload_receiver.try_recv() {
+            self.preload_active = self.preload_active.saturating_sub(1);
+            if result.generation != self.preload_generation {
+                continue;
+            }
+            let Ok(asset) = result.asset else {
+                continue;
+            };
+            match asset {
+                PreparedAsset::Image {
+                    key,
+                    width,
+                    height,
+                    rgba,
+                    position,
+                } => self.insert_prepared_texture(key, width, height, &rgba, position),
+                PreparedAsset::Sound { key, bytes } => {
+                    self.insert_prepared_sound(key, &bytes).await
+                }
+            }
+            // GPU uploads and audio registration remain on the main thread. Limit
+            // them to one per frame so completed workers cannot cause a frame spike.
+            break;
+        }
+
+        while self.preload_active < self.preload_workers {
+            let Some(item) = self.preload_queue.pop_front() else {
+                break;
+            };
+            let key = match &item {
+                PreloadItem::Image(key) | PreloadItem::Sound(key) => key,
+            };
+            let Ok(job) = self.assets.read_job(key) else {
+                continue;
+            };
+            let sender = self.preload_sender.clone();
+            let generation = self.preload_generation;
+            self.preload_active += 1;
+            thread::spawn(move || {
+                let asset = job
+                    .read()
+                    .and_then(|bytes| prepare_preload_asset(item, bytes));
+                let _ = sender.send(PreloadResult { generation, asset });
+            });
+        }
+    }
+
+    pub(super) fn resolve_image(&self, file: &str, tag_path: &str) -> Option<String> {
+        image_candidates(file, tag_path)
+            .into_iter()
+            .find(|candidate| self.assets.contains(candidate))
+    }
+
+    pub(super) fn resolve_image_animation(
+        &self,
+        file: &str,
+        tag_path: &str,
+    ) -> Option<ImageAnimation> {
+        let descriptor = image_animation_descriptor(file, tag_path);
+        let source = self.assets.read_string(&descriptor).ok()?;
+        parse_image_animation(&source)
+    }
+
+    pub(super) fn preload_texture(&mut self, key: &str) {
+        if self.textures.contains_key(key) {
+            return;
+        }
+        let Ok(bytes) = self.assets.read(key) else {
+            return;
+        };
+        self.insert_texture(key.to_owned(), &bytes);
+    }
+
+    pub(super) fn insert_texture(&mut self, key: String, bytes: &[u8]) {
+        if self.textures.contains_key(&key) {
+            return;
+        }
+        self.image_positions
+            .entry(key.clone())
+            .or_insert_with(|| png_position(bytes));
+        let texture = Texture2D::from_file_with_format(bytes, None);
+        texture.set_filter(FilterMode::Linear);
+        self.textures.insert(key, texture);
+    }
+
+    pub(super) fn insert_prepared_texture(
+        &mut self,
+        key: String,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+        position: Option<(f32, f32)>,
+    ) {
+        if self.textures.contains_key(&key) {
+            return;
+        }
+        self.image_positions
+            .insert(key.clone(), position.map(|(x, y)| vec2(x, y)));
+        let texture = Texture2D::from_rgba8(width, height, rgba);
+        texture.set_filter(FilterMode::Linear);
+        self.textures.insert(key, texture);
+    }
+
+    pub(super) async fn texture(&mut self, key: &str) -> Option<Texture2D> {
+        self.preload_texture(key);
+        self.textures.get(key).cloned()
+    }
+
+    pub(super) fn image_position(&mut self, key: &str) -> Vec2 {
+        if !self.image_positions.contains_key(key) {
+            let position = self
+                .assets
+                .read(key)
+                .ok()
+                .and_then(|bytes| png_position(&bytes));
+            self.image_positions.insert(key.to_owned(), position);
+        }
+        self.image_positions
+            .get(key)
+            .copied()
+            .flatten()
+            .unwrap_or(Vec2::ZERO)
+    }
+}
+
+pub(super) fn prepare_preload_asset(item: PreloadItem, bytes: Vec<u8>) -> Result<PreparedAsset> {
+    match item {
+        PreloadItem::Image(key) => {
+            let position = png_position(&bytes).map(|position| (position.x, position.y));
+            let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .context("failed to decode preloaded PNG")?
+                .into_rgba8();
+            let width = u16::try_from(image.width()).context("preloaded image is too wide")?;
+            let height = u16::try_from(image.height()).context("preloaded image is too tall")?;
+            Ok(PreparedAsset::Image {
+                key,
+                width,
+                height,
+                rgba: image.into_raw(),
+                position,
+            })
+        }
+        PreloadItem::Sound(key) => Ok(PreparedAsset::Sound {
+            key,
+            bytes: prepare_sound_for_quad_snd(&bytes).unwrap_or(bytes),
+        }),
+    }
+}
+
+#[derive(Debug, Default)]
+pub(super) struct ScriptPreloadAssets {
+    pub(super) images: Vec<String>,
+    pub(super) sounds: Vec<String>,
+}
+
+pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> ScriptPreloadAssets {
+    let mut images = HashSet::new();
+    let mut sounds = HashSet::new();
+
+    let mut add_image = |file: &str, path: &str| {
+        for candidate in image_candidates(file, path) {
+            if assets.contains(&candidate) {
+                images.insert(candidate);
+                return;
+            }
+        }
+        let descriptor = image_animation_descriptor(file, path);
+        let Some(animation) = assets
+            .read_string(&descriptor)
+            .ok()
+            .and_then(|source| parse_image_animation(&source))
+        else {
+            return;
+        };
+        for frame in animation.frames {
+            if let Some(candidate) = image_candidates(&frame, path)
+                .into_iter()
+                .find(|candidate| assets.contains(candidate))
+            {
+                images.insert(candidate);
+            }
+        }
+    };
+
+    for block in &script.blocks {
+        for command in &block.commands {
+            match command.name.as_str() {
+                "bg" => {
+                    if let Some(file) = command.string("file") {
+                        add_image(file, command.string("path").unwrap_or(":bg/"));
+                    }
+                }
+                "fg" => {
+                    if let Some(file) = command.string("file") {
+                        let path = command.string("path").unwrap_or(":fg/");
+                        add_image(file, path);
+                        if matches!(command.integer("mode"), Some(1 | 3)) {
+                            let portrait_path = message_portrait_path(path);
+                            add_image(&message_portrait_file(file), &portrait_path);
+                            if let Some(face) = command.string("face") {
+                                add_image(face, &portrait_path);
+                            }
+                        }
+                        if let Some(face) = command.string("face") {
+                            add_image(face, path);
+                        }
+                    }
+                }
+                "bgm" => {
+                    if command.integer("stop") != Some(1)
+                        && let Some(file) = command.string("file")
+                    {
+                        for candidate in [
+                            format!("sound/bgm/{file}.ogg"),
+                            format!("sound/bgm/{file}_a.ogg"),
+                            format!("sound/bgm/{file}_b.ogg"),
+                        ] {
+                            if assets.contains(&candidate) {
+                                sounds.insert(candidate);
+                            }
+                        }
+                    }
+                }
+                "se" => {
+                    if command.integer("stop") != Some(1)
+                        && let Some(file) = command.string("file")
+                    {
+                        for candidate in [
+                            format!("sound/se/{file}.ogg"),
+                            format!("sound/bgv/{file}.ogg"),
+                        ] {
+                            if assets.contains(&candidate) {
+                                sounds.insert(candidate);
+                                break;
+                            }
+                        }
+                    }
+                }
+                "lvo" => {
+                    if command.integer("stop") != Some(1)
+                        && let Some(file) = command.string("file")
+                    {
+                        let mut candidates = vec![format!("sound/bgv/{file}.ogg")];
+                        if let Some(character) = command.string("ch") {
+                            candidates.push(format!("sound/vo/{character}/{file}.ogg"));
+                        }
+                        candidates.push(format!("sound/vo/{file}.ogg"));
+                        if let Some(candidate) = candidates
+                            .into_iter()
+                            .find(|candidate| assets.contains(candidate))
+                        {
+                            sounds.insert(candidate);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut images = images.into_iter().collect::<Vec<_>>();
+    let mut sounds = sounds.into_iter().collect::<Vec<_>>();
+    images.sort();
+    sounds.sort();
+    ScriptPreloadAssets { images, sounds }
+}

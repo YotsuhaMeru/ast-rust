@@ -1,6 +1,8 @@
-assets/
+unpacked_assets/
 target/
 *.exe
 *.log
 *.pfs*
 *.json
+Art*/
+A*.md
