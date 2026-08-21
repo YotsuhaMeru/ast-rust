@@ -49,6 +49,9 @@ impl Engine {
             self.collect_portrait_image_keys(portrait, keys);
         }
         if let Some(transition) = &self.transition {
+            if let TransitionKind::Rule { texture } = &transition.kind {
+                keys.insert(texture.clone());
+            }
             if let Some(background) = &transition.source.background {
                 keys.insert(background.clone());
             }
@@ -135,10 +138,18 @@ impl Engine {
             }
         }
         if let Some(voice) = &self.voice {
-            keys.insert(voice.clone());
+            keys.insert(voice.active_key.clone());
         }
-        keys.extend(self.loop_voices.values().cloned());
-        keys.extend(self.effects.values().cloned());
+        keys.extend(
+            self.loop_voices
+                .values()
+                .map(|playback| playback.active_key.clone()),
+        );
+        keys.extend(
+            self.effects
+                .values()
+                .map(|playback| playback.active_key.clone()),
+        );
     }
 
     pub(super) async fn preload_next_asset(&mut self) {
@@ -363,6 +374,11 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                         }
                     });
                     add_image(file, path);
+                }
+                "trans" | "extrans" => {
+                    if let Some(rule) = runtime::transition_rule_name(command) {
+                        add_image(&rule, ":rule/");
+                    }
                 }
                 "bgm" => {
                     if command.integer("stop") != Some(1)

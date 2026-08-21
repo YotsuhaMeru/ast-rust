@@ -11,6 +11,8 @@ pub(super) struct Settings {
     pub text_characters_per_second: f32,
     pub auto_no_voice_wait: f64,
     pub show_debug_info: bool,
+    /// Native `conf.finish01`: 0 = inside, 1 = outside, 2 = ask the player.
+    pub finish01: u8,
 }
 
 impl Default for Settings {
@@ -23,6 +25,7 @@ impl Default for Settings {
             text_characters_per_second: 40.0,
             auto_no_voice_wait: 2.0,
             show_debug_info: false,
+            finish01: 2,
         }
     }
 }
@@ -48,6 +51,9 @@ impl Settings {
         self.se_volume = self.se_volume.clamp(0.0, 1.0);
         self.text_characters_per_second = self.text_characters_per_second.clamp(5.0, 120.0);
         self.auto_no_voice_wait = self.auto_no_voice_wait.clamp(0.0, 10.0);
+        if self.finish01 > 2 {
+            self.finish01 = 2;
+        }
         self
     }
 }
@@ -63,6 +69,7 @@ mod tests {
             voice_volume: -1.0,
             text_characters_per_second: 1.0,
             auto_no_voice_wait: 99.0,
+            finish01: 3,
             ..Settings::default()
         }
         .sanitized();
@@ -70,5 +77,6 @@ mod tests {
         assert_eq!(settings.voice_volume, 0.0);
         assert_eq!(settings.text_characters_per_second, 5.0);
         assert_eq!(settings.auto_no_voice_wait, 10.0);
+        assert_eq!(settings.finish01, 2);
     }
 }

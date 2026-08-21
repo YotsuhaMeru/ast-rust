@@ -1,3 +1,4 @@
+use super::scene::foreground_changes_composition;
 use super::*;
 
 impl Engine {
@@ -15,6 +16,10 @@ impl Engine {
             self.handle_settings_input();
             return Ok(());
         }
+        if self.wait == WaitState::Choice {
+            self.handle_choice_input().await;
+            return Ok(());
+        }
         if is_key_pressed(KeyCode::Escape) {
             self.stop_all_audio();
             self.wait = WaitState::End;
@@ -28,7 +33,7 @@ impl Engine {
             self.auto = false;
             if self.skip {
                 self.stop_voice();
-                self.stop_all_effects();
+                self.stop_all_effects_faded(0.0);
                 self.quake = None;
             }
         }
@@ -44,6 +49,23 @@ impl Engine {
             self.status = "Quick-loaded".to_owned();
         }
         Ok(())
+    }
+
+    pub(super) async fn handle_choice_input(&mut self) {
+        let direction =
+            i32::from(is_key_pressed(KeyCode::Down)) - i32::from(is_key_pressed(KeyCode::Up));
+        if direction != 0 {
+            self.focused_choice =
+                move_choice_focus(self.focused_choice, self.choices.len(), direction);
+        }
+        if (is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space))
+            && let Some(choice) = self
+                .focused_choice
+                .and_then(|index| self.choices.get(index))
+                .cloned()
+        {
+            self.confirm_choice(choice).await;
+        }
     }
 
     pub(super) fn handle_settings_input(&mut self) {
@@ -118,24 +140,25 @@ impl Engine {
     }
 
     pub(super) fn apply_live_volumes(&self) {
-        if let Some(playback) = &self.bgm
-            && let Some(sound) = self.sounds.get(&playback.active_key)
-        {
-            set_sound_volume(sound, playback.volume * self.settings.bgm_volume);
-        }
-        if let Some(key) = &self.voice
-            && let Some(sound) = self.sounds.get(key)
-        {
-            set_sound_volume(sound, 0.85 * self.settings.voice_volume);
-        }
-        for key in self.loop_voices.values() {
-            if let Some(sound) = self.sounds.get(key) {
-                set_sound_volume(sound, self.settings.voice_volume);
+        let now = get_time();
+        for playback in self.bgm.iter().chain(&self.fading_bgms) {
+            if let Some(sound) = self.sounds.get(&playback.active_key) {
+                set_sound_volume(sound, playback.gain_at(now) * self.settings.bgm_volume);
             }
         }
-        for key in self.effects.values() {
-            if let Some(sound) = self.sounds.get(key) {
-                set_sound_volume(sound, self.settings.se_volume);
+        if let Some(voice) = &self.voice
+            && let Some(sound) = self.sounds.get(&voice.active_key)
+        {
+            set_sound_volume(sound, voice.gain_at(now) * self.settings.voice_volume);
+        }
+        for playback in self.loop_voices.values() {
+            if let Some(sound) = self.sounds.get(&playback.active_key) {
+                set_sound_volume(sound, playback.gain_at(now) * self.settings.voice_volume);
+            }
+        }
+        for playback in self.effects.values() {
+            if let Some(sound) = self.sounds.get(&playback.active_key) {
+                set_sound_volume(sound, playback.gain_at(now) * self.settings.se_volume);
             }
         }
     }
@@ -168,7 +191,7 @@ impl Engine {
     }
 
     pub(super) fn auto_dialogue_ready(&self) -> bool {
-        if let Some(voice_ends_at) = self.voice_ends_at {
+        if let Some(voice_ends_at) = self.voice.as_ref().and_then(|voice| voice.ends_at) {
             return get_time() >= voice_ends_at;
         }
         self.message_fully_visible()
@@ -197,12 +220,26 @@ impl Engine {
         if self.wait == WaitState::None {
             return true;
         }
+        let now = get_time();
         if let WaitState::Timed(deadline) = self.wait {
-            return self.skip || get_time() >= deadline;
+            return self.skip || now >= deadline;
         }
         let clicked = is_key_pressed(KeyCode::Space)
             || is_key_pressed(KeyCode::Enter)
             || is_mouse_button_pressed(MouseButton::Left);
+        if self.wait == WaitState::Transition {
+            let Some(effect) = self.transition.as_ref() else {
+                self.wait = WaitState::None;
+                return true;
+            };
+            let finished = transition_progress(effect.started, effect.duration, now) >= 1.0;
+            let input_skip = effect.input == TransitionInput::Enabled && (clicked || self.skip);
+            if finished || input_skip {
+                self.finish_transition_wait(now, input_skip);
+                return self.wait == WaitState::None;
+            }
+            return false;
+        }
         if clicked && !self.message_fully_visible() {
             self.message_started = f64::NEG_INFINITY;
             return false;
@@ -212,11 +249,9 @@ impl Engine {
 
     pub(super) async fn advance(&mut self) -> Result<()> {
         self.stop_voice();
-        self.voice_ends_at = None;
         self.wait = WaitState::None;
         self.dialogue = None;
         self.active_portrait = None;
-        self.pending_scene_snapshot = (!self.skip).then(|| self.scene_snapshot());
         loop {
             if self.position.block >= self.script.blocks.len() {
                 self.stop_all_audio();
@@ -240,6 +275,10 @@ impl Engine {
     pub(super) async fn execute(&mut self, command: Command) -> Result<bool> {
         match command.name.as_str() {
             "text" => {
+                // Native clickPrepare expands the asynchronous image buffer before
+                // entering each dialogue wait. Without this, sync=0 EV differences
+                // remain pending after the first image and never reach the screen.
+                self.flush_pending_scene_for_wait();
                 self.message_visible = true;
                 let language = self
                     .script
@@ -258,7 +297,6 @@ impl Engine {
                         .cloned()
                 });
                 self.message_started = get_time();
-                self.voice_ends_at = None;
                 if !self.skip
                     && let Some(line) = &self.dialogue
                 {
@@ -273,71 +311,20 @@ impl Engine {
                 return Ok(true);
             }
             "bg" => {
-                if let Some(file) = command.string("file") {
-                    let path = command.string("path").unwrap_or(":bg/");
-                    let image = self.resolve_image(file, path);
-                    let animation = image
-                        .is_none()
-                        .then(|| self.resolve_image_animation(file, path))
-                        .flatten();
-                    if image.is_none() && animation.is_none() {
-                        // A missing asset must not erase the currently displayed scene.
-                        // Doing so exposes the black clear colour and makes the rest of
-                        // the scene look blank.
-                        self.status = format!("Background asset not found: {path}{file}");
-                        self.warn_unsupported(&command);
-                    } else if let Some(mut layer) = background_layer_from_command(&command) {
-                        if let Some(animation) = animation {
-                            layer.animation_frames = animation.frames;
-                            layer.animation_frame_seconds = animation.frame_seconds;
-                            layer.animation_started = get_time();
-                        }
-                        self.begin_image_transition();
-                        apply_background_layer_to(&mut self.background_layers, layer);
-                    } else if let Some(background) = image
-                        && self.background.as_deref() != Some(&background)
-                    {
-                        self.begin_image_transition();
-                        self.background = Some(background);
-                        self.background_layers.clear();
-                        self.foregrounds.clear();
-                        self.framed_foregrounds.clear();
-                    } else if animation.is_some() {
-                        self.status =
-                            format!("Animated background requires a layer id: {path}{file}");
-                        self.warn_unsupported(&command);
-                    }
+                if self.apply_background_command(&command) {
+                    return Ok(true);
                 }
             }
-            "fg" => {
-                if foreground_changes_composition(&self.foregrounds, &command) {
-                    self.begin_image_transition();
-                }
-                self.apply_foreground(&command);
-                if let Some(character) = command.string("ch") {
-                    attach_foreground_to_frame(
-                        &mut self.framed_foregrounds,
-                        &mut self.foregrounds,
-                        character,
-                    );
-                }
-            }
-            "fgf" => {
-                self.begin_image_transition();
-                if !apply_framed_foreground_to(
-                    &mut self.framed_foregrounds,
-                    &mut self.foregrounds,
-                    &command,
-                    get_time(),
-                ) && command.integer("mode") != Some(-1)
-                {
-                    self.warn_unsupported(&command);
-                }
-            }
+            "fg" => self.apply_foreground_command(&command),
+            "fgf" => self.apply_framed_foreground_command(&command),
             "fgact" => self.start_foreground_animation(&command),
             "quake" => self.start_quake(&command),
             "flash" => self.start_flash(&command),
-            "extrans" => self.start_transition(&command),
+            "trans" | "extrans" => {
+                if self.start_transition(&command) {
+                    return Ok(true);
+                }
+            }
             "colortone" => self.set_color_tone(&command),
             "movie" => {
                 if let Some(file) = command.string("file") {
@@ -352,6 +339,10 @@ impl Engine {
                 }
             }
             "ex" if command.string("func") == Some("wait") => {
+                // Artemis' ex wait runs image_loop before eqwait when asynchronous
+                // image commands are buffered. Present that composition here so an
+                // id-based bg (such as an eyecatch) is visible during the wait.
+                self.flush_pending_scene_for_wait();
                 let milliseconds = command.number("time").unwrap_or(0.0).max(0.0);
                 if !self.skip && milliseconds > 0.0 {
                     self.wait = WaitState::Timed(get_time() + milliseconds / 1000.0);
@@ -388,33 +379,60 @@ impl Engine {
             // that this runtime does not retain, so their native equivalent is a no-op.
             "ntclear" | "cacheclear" => {}
             "line" if command.string("mode") == Some("del") => {}
-            "cgdel" => {
-                self.begin_image_transition();
-                if command.integer("id").unwrap_or(-1) < 0 {
-                    self.background_layers.clear();
-                } else if let Some(id) = command.integer("id") {
-                    self.background_layers.retain(|layer| layer.id != id);
-                }
-            }
+            "cgdel" => self.apply_background_layer_deletion(&command),
             "bgm" => {
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command.number("time").unwrap_or(1_500.0).max(0.0)
+                };
                 if command.integer("stop") == Some(1) {
-                    self.stop_bgm();
-                } else if let Some(file) = command.string("file") {
+                    self.stop_bgm_faded(milliseconds);
+                } else if let Some(file) = command.string("file").or_else(|| command.string("0")) {
                     let looped = command.integer("loop") != Some(0);
-                    let volume = command
+                    // bgm_play uses scr.bgm.vol before replacing scr.bgm, so an
+                    // omitted vol inherits the previous logical BGM's target gain.
+                    let current_gain = self.bgm.as_ref().map_or(1.0, |playback| playback.gain);
+                    let gain = command
                         .number("vol")
                         .map(|value| (value as f32 / 100.0).clamp(0.0, 1.0))
-                        .unwrap_or(0.55);
-                    self.play_bgm(file, looped, volume).await;
+                        .unwrap_or(current_gain);
+                    let play_milliseconds = if self.skip {
+                        0.0
+                    } else {
+                        command.number("time").unwrap_or(0.0).max(0.0)
+                    };
+                    let pan = command
+                        .number("pan")
+                        .map(|value| (value as f32 / 100.0).clamp(-1.0, 1.0));
+                    self.play_bgm(file, looped, gain, play_milliseconds, pan)
+                        .await;
                 }
+            }
+            "bgm_fade" | "bgmfade" => {
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command.number("time").unwrap_or(1_500.0).max(0.0)
+                };
+                let gain = command
+                    .number("vol")
+                    .map(|value| (value as f32 / 100.0).clamp(0.0, 1.0))
+                    .unwrap_or(1.0);
+                self.fade_bgm(gain, milliseconds);
             }
             "se" => {
                 let id = command.integer("id").unwrap_or(1);
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command.number("time").unwrap_or(0.0).max(0.0)
+                };
                 if command.integer("stop") == Some(1) {
                     if id < 0 {
-                        self.stop_all_effects();
+                        self.stop_all_effects_faded(milliseconds);
                     } else {
-                        self.stop_effect(id);
+                        self.stop_effect_faded(id, milliseconds);
                     }
                 } else if !self.skip
                     && let Some(file) = command.string("file")
@@ -424,13 +442,26 @@ impl Engine {
                         .number("vol")
                         .map(|value| (value as f32 / 100.0).clamp(0.0, 1.0))
                         .unwrap_or(0.7);
-                    self.play_effect(id, file, looped, volume).await;
+                    self.play_effect(
+                        id,
+                        file,
+                        looped,
+                        volume,
+                        milliseconds,
+                        command.integer("cont") == Some(1),
+                    )
+                    .await;
                 }
             }
             "lvo" => {
                 let character = command.string("ch");
                 if command.integer("stop") == Some(1) {
-                    self.stop_loop_voice(character);
+                    let milliseconds = if self.skip {
+                        0.0
+                    } else {
+                        command.number("time").unwrap_or(0.0).max(0.0)
+                    };
+                    self.stop_loop_voice_faded(character, milliseconds);
                 } else if let Some(file) = command.string("file") {
                     let looped = command.integer("loop") != Some(0);
                     let volume = command
@@ -440,7 +471,14 @@ impl Engine {
                     self.play_loop_voice(file, character, looped, volume).await;
                 }
             }
-            "vostop" => self.stop_voice(),
+            "vostop" => {
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command.number("time").unwrap_or(0.0).max(0.0)
+                };
+                self.stop_voice_faded(milliseconds);
+            }
             "select" => {
                 if command.string("text") == Some("select") {
                     let label = command.string("label").map(str::to_owned);
@@ -457,7 +495,7 @@ impl Engine {
                         number: choice_index + 1,
                     });
                 } else if !self.pending_choices.is_empty() {
-                    self.choices = std::mem::take(&mut self.pending_choices)
+                    let choices: Vec<_> = std::mem::take(&mut self.pending_choices)
                         .into_iter()
                         .filter(|choice| {
                             choice.condition.as_deref().is_none_or(|condition| {
@@ -465,7 +503,15 @@ impl Engine {
                             })
                         })
                         .collect();
-                    if !self.choices.is_empty() {
+                    if let Some(number) =
+                        auto_choice_number(command.integer("auto"), self.settings.finish01)
+                        && let Some(choice) = choice_by_number(&choices, number)
+                    {
+                        self.confirm_choice(choice).await;
+                    } else if !choices.is_empty() {
+                        self.choices = choices;
+                        self.focused_choice = None;
+                        self.choice_mouse_position = None;
                         self.wait = WaitState::Choice;
                         return Ok(true);
                     }
@@ -520,17 +566,124 @@ impl Engine {
         }
     }
 
-    pub(super) fn apply_foreground(&mut self, command: &Command) {
+    pub(super) fn apply_background_command(&mut self, command: &Command) -> bool {
+        let Some(file) = command.string("file") else {
+            return false;
+        };
+        let path = command.string("path").unwrap_or(":bg/");
+        let image = self.resolve_image(file, path);
+        let animation = image
+            .is_none()
+            .then(|| self.resolve_image_animation(file, path))
+            .flatten();
+        if image.is_none() && animation.is_none() {
+            // A missing asset must not erase either the displayed or pending scene.
+            self.status = format!("Background asset not found: {path}{file}");
+            self.warn_unsupported(command);
+            return false;
+        }
+
+        let synchronous = background_command_is_synchronous(command);
+        let source = synchronous.then(|| self.scene_snapshot());
+        // Native image_bg expands an existing asynchronous image buffer with
+        // image_loop(true) before installing a synchronous background. Both
+        // mutations therefore belong to the synchronous command's destination.
+        let mut scene = self.take_pending_scene();
+        if let Some(mut layer) = background_layer_from_command_with_skip(command, self.skip) {
+            if let Some(animation) = animation {
+                layer.animation_frames = animation.frames;
+                layer.animation_frame_seconds = animation.frame_seconds;
+            }
+            apply_background_layer_to(&mut scene.background_layers, layer);
+        } else if let Some(mut layer) = base_background_layer_from_command(command, self.skip) {
+            if let Some(animation) = animation {
+                layer.animation_frames = animation.frames;
+                layer.animation_frame_seconds = animation.frame_seconds;
+            }
+            scene.background = None;
+            scene.base_background_layer = Some(layer);
+            scene.background_layers.clear();
+            scene.foregrounds.clear();
+            scene.framed_foregrounds.clear();
+        }
+        if let Some(source) = source {
+            let now = get_time();
+            prepare_pending_scene_for_presentation(&source, &mut scene, now);
+            self.install_scene(scene);
+            self.begin_synchronous_background_transition(source, command, now)
+        } else {
+            self.pending_scene_snapshot = Some(scene);
+            false
+        }
+    }
+
+    pub(super) fn apply_foreground_command(&mut self, command: &Command) {
+        let synchronous = image_command_is_synchronous(command);
+        let immediate = !synchronous
+            && self.pending_scene_snapshot.is_none()
+            && !foreground_changes_scene_composition(&self.scene_snapshot(), command);
+        let source = synchronous.then(|| self.scene_snapshot());
+        let mut scene = if synchronous || immediate {
+            self.scene_snapshot()
+        } else {
+            self.take_pending_scene()
+        };
         apply_foreground_to(
-            &mut self.foregrounds,
+            &mut scene.foregrounds,
             &mut self.portrait_candidates,
             command,
         );
-        self.layer_animations.retain(|animation| {
-            self.foregrounds
-                .iter()
-                .any(|layer| layer.id == animation.id)
-        });
+        if let Some(character) = command.string("ch") {
+            attach_foreground_to_frame(
+                &mut scene.framed_foregrounds,
+                &mut scene.foregrounds,
+                character,
+            );
+        }
+        if immediate {
+            // Native Artemis presents type/face replacements at the next draw boundary.
+            // Only scene composition changes wait for an explicit transition command.
+            self.install_scene(scene);
+        } else {
+            self.finish_image_mutation(scene, source);
+        }
+    }
+
+    pub(super) fn apply_framed_foreground_command(&mut self, command: &Command) {
+        let synchronous = image_command_is_synchronous(command);
+        let source = synchronous.then(|| self.scene_snapshot());
+        let mut scene = if synchronous {
+            self.scene_snapshot()
+        } else {
+            self.take_pending_scene()
+        };
+        if !apply_framed_foreground_to(
+            &mut scene.framed_foregrounds,
+            &mut scene.foregrounds,
+            command,
+            get_time(),
+        ) && command.integer("mode") != Some(-1)
+        {
+            self.warn_unsupported(command);
+            return;
+        }
+        self.finish_image_mutation(scene, source);
+    }
+
+    pub(super) fn apply_background_layer_deletion(&mut self, command: &Command) {
+        let synchronous = image_command_is_synchronous(command);
+        let source = synchronous.then(|| self.scene_snapshot());
+        let mut scene = if synchronous {
+            self.scene_snapshot()
+        } else {
+            self.take_pending_scene()
+        };
+        if command.integer("id").unwrap_or(-1) < 0 {
+            scene.background_layers.clear();
+        } else if let Some(id) = command.integer("id") {
+            scene.background_layers.retain(|layer| layer.id != id);
+        }
+        self.finish_image_mutation(scene, source);
     }
 
     pub(super) fn start_foreground_animation(&mut self, command: &Command) {
@@ -592,28 +745,186 @@ impl Engine {
     pub(super) fn scene_snapshot(&self) -> SceneSnapshot {
         SceneSnapshot {
             background: self.background.clone(),
+            base_background_layer: self.base_background_layer.clone(),
             background_layers: self.background_layers.clone(),
             foregrounds: self.foregrounds.clone(),
             framed_foregrounds: self.framed_foregrounds.clone(),
         }
     }
 
-    pub(super) fn begin_image_transition(&mut self) {
+    pub(super) fn take_pending_scene(&mut self) -> SceneSnapshot {
+        self.pending_scene_snapshot
+            .take()
+            .unwrap_or_else(|| self.scene_snapshot())
+    }
+
+    pub(super) fn finish_image_mutation(
+        &mut self,
+        scene: SceneSnapshot,
+        transition_source: Option<SceneSnapshot>,
+    ) {
+        let mut visible = self.scene_snapshot();
+        if let Some(source) = finish_scene_mutation(
+            &mut visible,
+            &mut self.pending_scene_snapshot,
+            scene,
+            transition_source.is_some(),
+        ) {
+            let now = get_time();
+            prepare_pending_scene_for_presentation(&source, &mut visible, now);
+            self.install_scene(visible);
+            self.begin_image_transition(source, now);
+        }
+    }
+
+    pub(super) fn install_scene(&mut self, scene: SceneSnapshot) {
+        self.background = scene.background;
+        self.base_background_layer = scene.base_background_layer;
+        self.background_layers = scene.background_layers;
+        self.foregrounds = scene.foregrounds;
+        self.framed_foregrounds = scene.framed_foregrounds;
+        self.layer_animations.retain(|animation| {
+            self.foregrounds
+                .iter()
+                .any(|layer| layer.id == animation.id)
+        });
+    }
+
+    pub(super) fn begin_synchronous_background_transition(
+        &mut self,
+        source: SceneSnapshot,
+        command: &Command,
+        now: f64,
+    ) -> bool {
+        let duration = background_transition_duration(command, self.skip);
+        let post_wait = background_transition_post_wait(command, self.skip);
+        if duration == 0.0 {
+            self.transition = None;
+            self.wait = if post_wait > 0.0 {
+                WaitState::Timed(now + post_wait)
+            } else {
+                WaitState::None
+            };
+            return self.wait != WaitState::None;
+        }
+
+        let kind = transition_rule_name(command)
+            .and_then(|rule| self.resolve_image(&rule, ":rule/"))
+            .map_or(TransitionKind::CrossFade, |texture| TransitionKind::Rule {
+                texture,
+            });
+        self.transition = Some(TransitionEffect {
+            started: now,
+            source,
+            kind,
+            duration,
+            vague: command
+                .number("vague")
+                .unwrap_or(f64::from(DEFAULT_TRANSITION_VAGUE))
+                .max(0.0) as f32,
+            input: TransitionInput::Enabled,
+            post_wait,
+            blocking: true,
+        });
+        self.wait = WaitState::Transition;
+        true
+    }
+
+    pub(super) fn begin_image_transition(&mut self, source: SceneSnapshot, now: f64) {
         if self.skip {
             self.transition = None;
-            self.pending_scene_snapshot = None;
-        } else if let Some(source) = self.pending_scene_snapshot.take() {
+        } else {
             self.transition = Some(TransitionEffect {
-                started: get_time(),
+                started: now,
                 source,
+                kind: TransitionKind::CrossFade,
+                duration: DEFAULT_TRANSITION_MILLISECONDS / 1000.0,
+                vague: DEFAULT_TRANSITION_VAGUE,
+                input: TransitionInput::Enabled,
+                post_wait: 0.0,
+                blocking: false,
             });
         }
     }
 
-    pub(super) fn start_transition(&mut self, _command: &Command) {
-        if self.skip {
+    pub(super) fn flush_pending_scene_for_wait(&mut self) {
+        let now = get_time();
+        let mut visible = self.scene_snapshot();
+        let Some(source) =
+            commit_pending_scene_for_wait(&mut visible, &mut self.pending_scene_snapshot, now)
+        else {
+            return;
+        };
+        self.install_scene(visible);
+        self.begin_image_transition(source, now);
+    }
+
+    pub(super) fn start_transition(&mut self, command: &Command) -> bool {
+        let now = get_time();
+        let mut visible = self.scene_snapshot();
+        let Some(source) =
+            commit_pending_scene(&mut visible, &mut self.pending_scene_snapshot, now)
+        else {
+            return false;
+        };
+        self.install_scene(visible);
+
+        let duration =
+            transition_duration(command.number("time").or_else(|| command.number("fade")));
+        let input = transition_input(command.integer("input"));
+        let immediate = command.integer("type") == Some(0)
+            || duration == 0.0
+            || (self.skip && input != TransitionInput::Disabled);
+        if immediate {
             self.transition = None;
+            let post_wait = if self.skip && input != TransitionInput::Disabled {
+                0.0
+            } else {
+                milliseconds_to_seconds(command.number("wait").unwrap_or(0.0))
+            };
+            self.wait = if post_wait > 0.0 {
+                WaitState::Timed(get_time() + post_wait)
+            } else {
+                WaitState::None
+            };
+            return self.wait != WaitState::None;
         }
+
+        let kind = transition_rule_name(command)
+            .and_then(|rule| self.resolve_image(&rule, ":rule/"))
+            .map_or(TransitionKind::CrossFade, |texture| TransitionKind::Rule {
+                texture,
+            });
+        self.transition = Some(TransitionEffect {
+            started: now,
+            source,
+            kind,
+            duration,
+            vague: command
+                .number("vague")
+                .unwrap_or(f64::from(DEFAULT_TRANSITION_VAGUE))
+                .max(0.0) as f32,
+            input,
+            post_wait: milliseconds_to_seconds(command.number("wait").unwrap_or(0.0)),
+            blocking: true,
+        });
+        self.wait = WaitState::Transition;
+        true
+    }
+
+    pub(super) fn finish_transition_wait(&mut self, now: f64, input_skipped: bool) {
+        let post_wait = self
+            .transition
+            .take()
+            .filter(|effect| effect.blocking)
+            .map_or(0.0, |effect| {
+                transition_post_wait(effect.post_wait, input_skipped)
+            });
+        self.wait = if post_wait > 0.0 {
+            WaitState::Timed(now + post_wait)
+        } else {
+            WaitState::None
+        };
     }
 
     pub(super) fn set_color_tone(&mut self, command: &Command) {
@@ -632,6 +943,30 @@ impl Engine {
                 return;
             }
         };
+    }
+
+    pub(super) async fn confirm_choice(&mut self, choice: Choice) {
+        self.choices.clear();
+        self.focused_choice = None;
+        self.choice_mouse_position = None;
+        self.wait = WaitState::None;
+        let resolution = resolve_choice(&choice);
+        if let Some(expression) = resolution.expression.as_deref()
+            && !evaluate_flag_expression(&mut self.flags, expression)
+        {
+            self.status = format!("Unsupported choice expression: {expression}");
+        }
+        match resolution.destination {
+            ChoiceDestination::Script { file, label } => {
+                if let Err(error) = self.switch_script(&file, label.as_deref()).await {
+                    self.status = format!("Failed to open choice destination: {error}");
+                }
+            }
+            ChoiceDestination::Label(label) => self.jump_label(&label),
+            ChoiceDestination::Number(number) => {
+                self.flags.insert("f.s".to_owned(), number as f64);
+            }
+        }
     }
 
     pub(super) fn choice_caption(
@@ -663,12 +998,16 @@ impl Engine {
     }
 
     pub(super) fn jump_label(&mut self, label: &str) {
+        self.focused_choice = None;
+        self.choice_mouse_position = None;
         if let Some(position) = self.script.labels.get(label).copied() {
             self.position = position;
         }
     }
 
     pub(super) async fn switch_script(&mut self, file: &str, label: Option<&str>) -> Result<()> {
+        self.focused_choice = None;
+        self.choice_mouse_position = None;
         let name = normalize_script_name(file);
         self.script = load_script(&self.assets, &name)?;
         self.script_name = name;
@@ -678,6 +1017,168 @@ impl Engine {
         }
         self.schedule_current_script_preload();
         Ok(())
+    }
+}
+
+pub(super) fn image_command_is_synchronous(command: &Command) -> bool {
+    command.integer("sync").unwrap_or(0) == 1
+}
+
+pub(super) fn milliseconds_to_seconds(milliseconds: f64) -> f64 {
+    milliseconds.max(0.0) / 1000.0
+}
+
+pub(super) fn transition_duration(milliseconds: Option<f64>) -> f64 {
+    milliseconds_to_seconds(milliseconds.unwrap_or(DEFAULT_TRANSITION_MILLISECONDS))
+}
+
+pub(super) fn transition_input(input: Option<i64>) -> TransitionInput {
+    match input.unwrap_or(1) {
+        0 => TransitionInput::Disabled,
+        2 => TransitionInput::SkipAtStart,
+        _ => TransitionInput::Enabled,
+    }
+}
+
+pub(super) fn transition_rule_name(command: &Command) -> Option<String> {
+    command
+        .string("rule")
+        .map(str::to_owned)
+        .or_else(|| command.integer("rule").map(|rule| format!("{rule:03}")))
+}
+
+pub(super) fn transition_post_wait(post_wait: f64, input_skipped: bool) -> f64 {
+    if input_skipped {
+        0.0
+    } else {
+        post_wait.max(0.0)
+    }
+}
+
+pub(super) fn transition_progress(started: f64, duration: f64, now: f64) -> f64 {
+    if duration <= 0.0 {
+        1.0
+    } else {
+        ((now - started) / duration).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn rule_mask_alpha(rule: f32, progress: f32, vague: f32) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.0 {
+        return 0.0;
+    }
+    if progress >= 1.0 {
+        return 1.0;
+    }
+    let rule = rule.clamp(0.0, 1.0) * 255.0;
+    let threshold = progress * (255.0 + vague.max(0.0));
+    if vague <= 0.0 {
+        f32::from(rule <= threshold)
+    } else {
+        ((threshold - rule) / vague).clamp(0.0, 1.0)
+    }
+}
+
+pub(super) fn background_command_is_synchronous(command: &Command) -> bool {
+    command
+        .integer("sync")
+        .unwrap_or_else(|| i64::from(command.integer("id").is_none()))
+        == 1
+}
+
+pub(super) fn background_transition_duration(command: &Command, skipped: bool) -> f64 {
+    let milliseconds = command
+        .number("time")
+        .unwrap_or(DEFAULT_TRANSITION_MILLISECONDS);
+    if skipped || command.integer("notrans") == Some(1) || milliseconds < 2.0 {
+        0.0
+    } else {
+        milliseconds_to_seconds(milliseconds)
+    }
+}
+
+pub(super) fn background_transition_post_wait(command: &Command, skipped: bool) -> f64 {
+    if skipped {
+        0.0
+    } else {
+        milliseconds_to_seconds(command.number("wait").unwrap_or(0.0))
+    }
+}
+
+pub(super) fn foreground_changes_scene_composition(
+    scene: &SceneSnapshot,
+    command: &Command,
+) -> bool {
+    let mut foregrounds = scene.foregrounds.clone();
+    foregrounds.extend(
+        scene
+            .framed_foregrounds
+            .iter()
+            .filter_map(|frame| frame.foreground.clone()),
+    );
+    foreground_changes_composition(&foregrounds, command)
+}
+
+pub(super) fn finish_scene_mutation(
+    visible: &mut SceneSnapshot,
+    pending: &mut Option<SceneSnapshot>,
+    destination: SceneSnapshot,
+    synchronous: bool,
+) -> Option<SceneSnapshot> {
+    if synchronous {
+        let source = std::mem::replace(visible, destination);
+        Some(source)
+    } else {
+        *pending = Some(destination);
+        None
+    }
+}
+
+pub(super) fn commit_pending_scene(
+    visible: &mut SceneSnapshot,
+    pending: &mut Option<SceneSnapshot>,
+    now: f64,
+) -> Option<SceneSnapshot> {
+    let mut destination = pending.take()?;
+    prepare_pending_scene_for_presentation(visible, &mut destination, now);
+    Some(std::mem::replace(visible, destination))
+}
+
+pub(super) fn commit_pending_scene_for_wait(
+    visible: &mut SceneSnapshot,
+    pending: &mut Option<SceneSnapshot>,
+    now: f64,
+) -> Option<SceneSnapshot> {
+    commit_pending_scene(visible, pending, now)
+}
+
+pub(super) fn prepare_pending_scene_for_presentation(
+    visible: &SceneSnapshot,
+    pending: &mut SceneSnapshot,
+    now: f64,
+) {
+    if let Some(layer) = &mut pending.base_background_layer
+        && visible.base_background_layer.as_ref() != Some(layer)
+    {
+        activate_image_tweens(layer, now);
+        if !layer.animation_frames.is_empty() {
+            layer.animation_started = now;
+        }
+    }
+    for layer in &mut pending.background_layers {
+        if !visible.background_layers.iter().any(|old| old == layer) {
+            activate_image_tweens(layer, now);
+            if !layer.animation_frames.is_empty() {
+                layer.animation_started = now;
+            }
+        }
+    }
+    for frame in &mut pending.framed_foregrounds {
+        if !visible.framed_foregrounds.iter().any(|old| old == frame) {
+            frame.started = now;
+        }
     }
 }
 

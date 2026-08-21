@@ -1,23 +1,144 @@
 use super::*;
 
-pub(super) fn background_layer_from_command(command: &Command) -> Option<ImageLayer> {
-    let id = command.integer("id").unwrap_or(0);
-    if id <= 0 {
-        return None;
+fn image_tween_easing(command: &Command) -> ImageTweenEasing {
+    match command.string("ease").unwrap_or("out") {
+        "none" | "linear" => ImageTweenEasing::Linear,
+        "in" | "easein_quad" => ImageTweenEasing::EaseInQuad,
+        "inout" | "easeinout_quad" => ImageTweenEasing::EaseInOutQuad,
+        _ => ImageTweenEasing::EaseOutQuad,
     }
+}
+
+fn image_tween_channel(
+    command: &Command,
+    start: &str,
+    end: &str,
+    duration: &str,
+    fallback_end: f32,
+    scale: f32,
+    skipped: bool,
+) -> (f32, Option<ImageTweenChannel>) {
+    let destination = command
+        .number(end)
+        .map_or(fallback_end, |value| value as f32 * scale);
+    let Some(from) = command.number(start).map(|value| value as f32 * scale) else {
+        return (destination, None);
+    };
+    let milliseconds = command
+        .number(duration)
+        .or_else(|| command.number("speed"))
+        .or_else(|| command.number("time"))
+        .unwrap_or(0.0)
+        .max(0.0);
+    if skipped || milliseconds == 0.0 || command.integer("loop") == Some(-1) {
+        return (destination, None);
+    }
+    (
+        destination,
+        Some(ImageTweenChannel {
+            from,
+            to: destination,
+            duration: milliseconds / 1000.0,
+        }),
+    )
+}
+
+fn image_layer_from_command(command: &Command, id: i64, skipped: bool) -> Option<ImageLayer> {
+    let (x, x_tween) = image_tween_channel(command, "x2", "x", "xsp", 0.0, 1.0, skipped);
+    let (y, y_tween) = image_tween_channel(command, "y2", "y", "ysp", 0.0, 1.0, skipped);
+    let (zoom, zoom_tween) = image_tween_channel(command, "z2", "zoom", "zsp", 1.0, 0.01, skipped);
     Some(ImageLayer {
         id,
         file: command.string("file")?.to_owned(),
         path: command.string("path").unwrap_or(":bg/").to_owned(),
-        x: command.number("x").unwrap_or(0.0) as f32,
-        y: command.number("y").unwrap_or(0.0) as f32,
-        zoom: command.number("zoom").unwrap_or(100.0) as f32 / 100.0,
+        x,
+        y,
+        zoom,
         alpha: (command.number("alpha").unwrap_or(255.0) as f32 / 255.0).clamp(0.0, 1.0),
+        base_x: command.number("bx").unwrap_or(0.0) as f32,
+        base_y: command.number("by").unwrap_or(0.0) as f32,
+        anchor_x: command.number("ax").unwrap_or(640.0) as f32,
+        anchor_y: command.number("ay").unwrap_or(360.0) as f32,
+        tween: ImageTween {
+            x: x_tween,
+            y: y_tween,
+            zoom: zoom_tween,
+            started: None,
+            easing: image_tween_easing(command),
+        },
         level: command.number("lv").unwrap_or(0.0) as f32,
         animation_frames: Vec::new(),
         animation_frame_seconds: 0.0,
         animation_started: 0.0,
     })
+}
+
+#[cfg(test)]
+pub(super) fn background_layer_from_command(command: &Command) -> Option<ImageLayer> {
+    let id = command.integer("id").unwrap_or(0);
+    (id > 0)
+        .then(|| image_layer_from_command(command, id, false))
+        .flatten()
+}
+
+pub(super) fn background_layer_from_command_with_skip(
+    command: &Command,
+    skipped: bool,
+) -> Option<ImageLayer> {
+    let id = command.integer("id").unwrap_or(0);
+    (id > 0)
+        .then(|| image_layer_from_command(command, id, skipped))
+        .flatten()
+}
+
+pub(super) fn base_background_layer_from_command(
+    command: &Command,
+    skipped: bool,
+) -> Option<ImageLayer> {
+    (command.integer("id").unwrap_or(0) <= 0)
+        .then(|| image_layer_from_command(command, 0, skipped))
+        .flatten()
+}
+
+pub(super) fn activate_image_tweens(layer: &mut ImageLayer, now: f64) {
+    if layer.tween.started.is_none()
+        && (layer.tween.x.is_some() || layer.tween.y.is_some() || layer.tween.zoom.is_some())
+    {
+        layer.tween.started = Some(now);
+    }
+}
+
+fn sample_image_tween_channel(
+    channel: Option<ImageTweenChannel>,
+    started: Option<f64>,
+    easing: ImageTweenEasing,
+    now: f64,
+    fallback: f32,
+) -> f32 {
+    let Some(channel) = channel else {
+        return fallback;
+    };
+    let progress = started.map_or(0.0, |started| {
+        ((now - started) / channel.duration).clamp(0.0, 1.0) as f32
+    });
+    let eased = match easing {
+        ImageTweenEasing::Linear => progress,
+        ImageTweenEasing::EaseInQuad => progress * progress,
+        ImageTweenEasing::EaseInOutQuad if progress < 0.5 => 2.0 * progress * progress,
+        ImageTweenEasing::EaseInOutQuad => 1.0 - (-2.0 * progress + 2.0).powi(2) / 2.0,
+        ImageTweenEasing::EaseOutQuad => 1.0 - (1.0 - progress).powi(2),
+    };
+    channel.from + (channel.to - channel.from) * eased
+}
+
+pub(super) fn image_layer_transform_at(layer: &ImageLayer, now: f64) -> (f32, f32, f32) {
+    let easing = layer.tween.easing;
+    let started = layer.tween.started;
+    (
+        sample_image_tween_channel(layer.tween.x, started, easing, now, layer.x),
+        sample_image_tween_channel(layer.tween.y, started, easing, now, layer.y),
+        sample_image_tween_channel(layer.tween.zoom, started, easing, now, layer.zoom),
+    )
 }
 
 pub(super) fn animation_frame_at(layer: &ImageLayer, now: f64) -> &str {

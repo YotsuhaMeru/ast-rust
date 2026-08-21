@@ -1,19 +1,32 @@
 use super::{
-    FramedForeground, ImageLayer, Layer, LayerAnimation,
+    AudioGainTween, BgmPlayback, Choice, ChoiceDestination, ChoiceResolution, EffectPlayback,
+    FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation, SaveData, SceneSnapshot,
+    TransitionInput, auto_choice_number, choice_by_number,
     graphics::{
         image_animation_descriptor, image_base_path, image_candidates, parse_image_animation,
         png_position,
     },
+    loop_voice_effective_gain,
     media::{resolve_movie_path, staff_roll_duration},
+    move_choice_focus,
     preload::script_preload_assets,
-    runtime::{foreground_animation_defaults, foreground_animation_duration},
+    resolve_choice,
+    runtime::{
+        background_command_is_synchronous, background_transition_duration,
+        background_transition_post_wait, commit_pending_scene, commit_pending_scene_for_wait,
+        finish_scene_mutation, foreground_animation_defaults, foreground_animation_duration,
+        foreground_changes_scene_composition, image_command_is_synchronous,
+        milliseconds_to_seconds, rule_mask_alpha, transition_duration, transition_input,
+        transition_post_wait, transition_progress, transition_rule_name,
+    },
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
         apply_framed_foreground_to, attach_foreground_to_frame, background_layer_from_command,
-        evaluate_flag_condition, evaluate_flag_expression, foreground_changes_composition,
-        frame_center_x, framed_foreground_from_command, framed_foreground_offset,
-        layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
-        unsupported_warning, warning_is_new,
+        base_background_layer_from_command, evaluate_flag_condition, evaluate_flag_expression,
+        foreground_changes_composition, frame_center_x, framed_foreground_from_command,
+        framed_foreground_offset, image_layer_transform_at, layer_animation_offset,
+        message_portrait_file, message_portrait_path, parse_hex_color, unsupported_warning,
+        warning_is_new,
     },
 };
 use crate::{
@@ -117,6 +130,17 @@ fn framed_foreground_command(source: &str) -> Command {
     }
 }
 
+fn transition_command(source: &str) -> Command {
+    let root = parse_document(source).unwrap();
+    Command {
+        name: "extrans".to_owned(),
+        arguments: match &root.array[0] {
+            Value::Table(table) => table.clone(),
+            _ => panic!("expected command table"),
+        },
+    }
+}
+
 fn background_command(source: &str) -> Command {
     let root = parse_document(source).unwrap();
     Command {
@@ -126,6 +150,214 @@ fn background_command(source: &str) -> Command {
             _ => panic!("expected command table"),
         },
     }
+}
+
+fn empty_scene(background: &str) -> SceneSnapshot {
+    SceneSnapshot {
+        background: Some(background.to_owned()),
+        base_background_layer: None,
+        background_layers: Vec::new(),
+        foregrounds: Vec::new(),
+        framed_foregrounds: Vec::new(),
+    }
+}
+
+#[test]
+fn native_image_sync_defaults_are_command_specific() {
+    assert!(background_command_is_synchronous(&background_command(
+        r#"{{"bg",file="bg001"}}"#
+    )));
+    assert!(!background_command_is_synchronous(&background_command(
+        r#"{{"bg",file="cinema01",id=5}}"#
+    )));
+    assert!(!background_command_is_synchronous(&background_command(
+        r#"{{"bg",file="bg001",sync=0}}"#
+    )));
+    assert!(background_command_is_synchronous(&background_command(
+        r#"{{"bg",file="cinema01",id=5,sync=1}}"#
+    )));
+    assert!(!image_command_is_synchronous(&foreground_command(
+        r#"{{"fg",file="hiy_z1a0500",mode=3}}"#
+    )));
+    assert!(image_command_is_synchronous(&framed_foreground_command(
+        r#"{{"fgf",frame="frame_ctr",mode=-1,sync=1}}"#
+    )));
+}
+
+#[test]
+fn synchronous_backgrounds_serialize_the_kano_end_black_and_ev_transitions() {
+    let black = background_command(
+        r#"{{"bg",file="black",path=":bg/",rule="rule_001",time=1000,vague=40,wait=250}}"#,
+    );
+    let ev = background_command(
+        r#"{{"bg",ax=1280,ay=720,bx=-640,by=-360,file="zev_kan_05a",path=":ev/ev_kan_05/",rule="rule_001",set="ev_kan_05",speed=95000,vague=40,x=-450,x2=500,y=300,y2=-150}}"#,
+    );
+
+    assert!(background_command_is_synchronous(&black));
+    assert!(background_command_is_synchronous(&ev));
+    assert_eq!(background_transition_duration(&black, false), 1.0);
+    assert_eq!(background_transition_post_wait(&black, false), 0.25);
+    assert_eq!(background_transition_duration(&ev, false), 0.5);
+    assert_eq!(background_transition_post_wait(&ev, false), 0.0);
+
+    let no_transition = background_command(r#"{{"bg",file="black",notrans=1,time=1000,wait=250}}"#);
+    let sub_frame = background_command(r#"{{"bg",file="black",time=1}}"#);
+    assert_eq!(background_transition_duration(&no_transition, false), 0.0);
+    assert_eq!(background_transition_duration(&sub_frame, false), 0.0);
+    assert_eq!(background_transition_duration(&black, true), 0.0);
+    assert_eq!(background_transition_post_wait(&black, true), 0.0);
+}
+
+#[test]
+fn buffered_image_composition_stays_hidden_until_transition_commit() {
+    let mut visible = empty_scene("old_bg");
+    visible.foregrounds.push(Layer {
+        id: 20,
+        character: Some("old".to_owned()),
+        file: "old_fg".to_owned(),
+        face: None,
+        path: ":fg/".to_owned(),
+        x: 0.0,
+        y: 0.0,
+    });
+    let original = visible.clone();
+    let mut pending = None;
+
+    let mut destination = visible.clone();
+    destination.background = Some("new_bg".to_owned());
+    destination.foregrounds.clear();
+    assert!(finish_scene_mutation(&mut visible, &mut pending, destination, false).is_none());
+
+    let mut destination = pending.take().unwrap();
+    apply_foreground_to(
+        &mut destination.foregrounds,
+        &mut HashMap::new(),
+        &foreground_command(r#"{{"fg",ch="妃愛",file="hiy_z1a0500",id=9,mode=3,sync=0}}"#),
+    );
+    assert!(finish_scene_mutation(&mut visible, &mut pending, destination, false).is_none());
+
+    assert_eq!(visible, original);
+    let source = commit_pending_scene(&mut visible, &mut pending, 42.0).unwrap();
+    assert_eq!(source, original);
+    assert_eq!(visible.background.as_deref(), Some("new_bg"));
+    assert_eq!(visible.foregrounds.len(), 1);
+    assert_eq!(visible.foregrounds[0].file, "hiy_z1a0500");
+    assert!(pending.is_none());
+}
+
+#[test]
+fn ex_wait_flushes_buffered_id_background_like_native_image_loop() {
+    let mut visible = empty_scene("old_bg");
+    let original = visible.clone();
+    let command = background_command(r#"{{"bg",file="catch04",id=9,lv=9,path=":cg/",time=500}}"#);
+    let layer = background_layer_from_command(&command).unwrap();
+    let mut destination = visible.clone();
+    apply_background_layer_to(&mut destination.background_layers, layer);
+    let mut pending = Some(destination);
+
+    let source = commit_pending_scene_for_wait(&mut visible, &mut pending, 42.0).unwrap();
+
+    assert_eq!(source, original);
+    assert!(pending.is_none());
+    assert_eq!(visible.background_layers.len(), 1);
+    assert_eq!(visible.background_layers[0].id, 9);
+    assert_eq!(visible.background_layers[0].file, "catch04");
+    assert_eq!(visible.background_layers[0].path, ":cg/");
+    assert_eq!(visible.background_layers[0].level, 9.0);
+}
+
+#[test]
+fn consecutive_dialogue_boundaries_present_each_buffered_ev_difference() {
+    let mut visible = empty_scene("ev_asu_03a");
+    let mut pending = None;
+
+    for expected in ["ev_asu_03b", "ev_asu_03c", "ev_asu_03a"] {
+        let mut destination = visible.clone();
+        destination.background = Some(expected.to_owned());
+        assert!(finish_scene_mutation(&mut visible, &mut pending, destination, false).is_none());
+
+        let source = commit_pending_scene_for_wait(&mut visible, &mut pending, 42.0).unwrap();
+        assert_ne!(source.background, visible.background);
+        assert_eq!(visible.background.as_deref(), Some(expected));
+        assert!(pending.is_none());
+    }
+}
+
+#[test]
+fn transition_milliseconds_convert_and_progress_exactly() {
+    assert_eq!(transition_duration(Some(0.0)), 0.0);
+    assert_eq!(transition_duration(Some(500.0)), 0.5);
+    assert_eq!(transition_duration(Some(1000.0)), 1.0);
+    assert_eq!(milliseconds_to_seconds(250.0), 0.25);
+    assert_eq!(transition_progress(10.0, 0.0, 10.0), 1.0);
+    assert_eq!(transition_progress(10.0, 0.5, 10.25), 0.5);
+    assert_eq!(transition_progress(10.0, 1.0, 11.0), 1.0);
+}
+
+#[test]
+fn transition_input_matches_native_zero_one_two_policy() {
+    assert_eq!(transition_input(None), TransitionInput::Enabled);
+    assert_eq!(transition_input(Some(0)), TransitionInput::Disabled);
+    assert_eq!(transition_input(Some(1)), TransitionInput::Enabled);
+    assert_eq!(transition_input(Some(2)), TransitionInput::SkipAtStart);
+}
+
+#[test]
+fn transition_rule_names_and_post_wait_match_lua_wrapper() {
+    assert_eq!(
+        transition_rule_name(&transition_command(r#"{{"extrans",rule=8}}"#)).as_deref(),
+        Some("008")
+    );
+    assert_eq!(
+        transition_rule_name(&transition_command(r#"{{"extrans",rule="rule_001"}}"#)).as_deref(),
+        Some("rule_001")
+    );
+    assert_eq!(transition_post_wait(0.25, false), 0.25);
+    assert_eq!(transition_post_wait(0.25, true), 0.0);
+}
+
+#[test]
+fn rule_transition_reveals_black_to_white_with_vague_boundary() {
+    assert_eq!(rule_mask_alpha(0.0, 0.0, 0.0), 0.0);
+    assert_eq!(rule_mask_alpha(0.0, 0.01, 0.0), 1.0);
+    assert_eq!(rule_mask_alpha(1.0, 0.99, 0.0), 0.0);
+    assert_eq!(rule_mask_alpha(1.0, 1.0, 0.0), 1.0);
+
+    let progress = 128.0 / 295.0;
+    assert_eq!(rule_mask_alpha(108.0 / 255.0, progress, 40.0), 0.5);
+    assert_eq!(rule_mask_alpha(88.0 / 255.0, progress, 40.0), 1.0);
+    assert_eq!(rule_mask_alpha(128.0 / 255.0, progress, 40.0), 0.0);
+}
+
+#[test]
+fn synchronous_image_composition_is_installed_immediately() {
+    let mut visible = empty_scene("old_bg");
+    let original = visible.clone();
+    let mut destination = visible.clone();
+    destination.background = Some("new_bg".to_owned());
+    let mut pending = None;
+
+    let source = finish_scene_mutation(&mut visible, &mut pending, destination, true).unwrap();
+
+    assert_eq!(source, original);
+    assert_eq!(visible.background.as_deref(), Some("new_bg"));
+    assert!(pending.is_none());
+}
+
+#[test]
+fn transition_rules_are_collected_from_the_artemis_rule_directory() {
+    let root = std::path::Path::new("unpacked_assets");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = crate::ast::Script::load_source(
+        r#"ast={{{"extrans",rule="008b",time=500}}},text={},label={}"#,
+        "transition-preload-test",
+    )
+    .unwrap();
+    let preload = script_preload_assets(&assets, &script);
+    assert_eq!(preload.images, ["image/rule/008b.png"]);
 }
 
 #[test]
@@ -146,6 +378,11 @@ fn id_background_command_creates_overlay_layer_like_artemis() {
             y: 0.0,
             zoom: 1.0,
             alpha: 192.0 / 255.0,
+            base_x: 0.0,
+            base_y: 0.0,
+            anchor_x: 640.0,
+            anchor_y: 360.0,
+            tween: ImageTween::default(),
             level: 5.0,
             animation_frames: Vec::new(),
             animation_frame_seconds: 0.0,
@@ -164,6 +401,11 @@ fn background_overlay_replaces_layer_with_same_id() {
         y: 0.0,
         zoom: 1.0,
         alpha: 1.0,
+        base_x: 0.0,
+        base_y: 0.0,
+        anchor_x: 640.0,
+        anchor_y: 360.0,
+        tween: ImageTween::default(),
         level: 0.0,
         animation_frames: Vec::new(),
         animation_frame_seconds: 0.0,
@@ -185,6 +427,100 @@ fn background_overlay_replaces_layer_with_same_id() {
 fn base_background_command_does_not_create_overlay_layer() {
     let command = background_command(r#"{{"bg",file="bg001",path=":bg/"}}"#);
     assert!(background_layer_from_command(&command).is_none());
+}
+
+#[test]
+fn background_tween_parses_native_axes_durations_and_coordinates() {
+    let command = background_command(
+        r#"{{"bg",ax=1280,ay=720,bx=-640,by=-360,file="zbg018_a",speed=120000,x=-640,x2=640,y=100,y2=100,z2=120,zoom=100,zsp=500}}"#,
+    );
+    let layer = base_background_layer_from_command(&command, false).unwrap();
+
+    assert_eq!((layer.base_x, layer.base_y), (-640.0, -360.0));
+    assert_eq!((layer.anchor_x, layer.anchor_y), (1280.0, 720.0));
+    assert_eq!(layer.tween.x.unwrap().duration, 120.0);
+    assert_eq!(layer.tween.y.unwrap().duration, 120.0);
+    assert_eq!(layer.tween.zoom.unwrap().duration, 0.5);
+    assert_eq!((layer.x, layer.y, layer.zoom), (-640.0, 100.0, 1.0));
+}
+
+#[test]
+fn background_tween_keeps_unspecified_axes_static() {
+    let x_only = base_background_layer_from_command(
+        &background_command(r#"{{"bg",file="zbg",speed=500,x=100,x2=0}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(x_only.tween.x.is_some());
+    assert!(x_only.tween.y.is_none());
+
+    let y_only = base_background_layer_from_command(
+        &background_command(r#"{{"bg",file="zbg",speed=500,y=100,y2=0}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(y_only.tween.x.is_none());
+    assert!(y_only.tween.y.is_some());
+}
+
+#[test]
+fn background_tween_samples_start_middle_and_end_per_axis() {
+    let command = background_command(
+        r#"{{"bg",file="zbg",ease="none",x=100,x2=0,xsp=500,y=-100,y2=100,ysp=1000,z2=120,zoom=100,zsp=500}}"#,
+    );
+    let mut layer = base_background_layer_from_command(&command, false).unwrap();
+    layer.tween.started = Some(10.0);
+
+    let start = image_layer_transform_at(&layer, 10.0);
+    assert_eq!((start.0, start.1), (0.0, 100.0));
+    assert!((start.2 - 1.2).abs() < 0.000_001);
+    let middle = image_layer_transform_at(&layer, 10.25);
+    assert_eq!((middle.0, middle.1), (50.0, 50.0));
+    assert!((middle.2 - 1.1).abs() < 0.000_001);
+    assert_eq!(image_layer_transform_at(&layer, 11.0), (100.0, -100.0, 1.0));
+}
+
+#[test]
+fn pending_background_tween_is_frozen_until_commit_timestamp() {
+    let command =
+        background_command(r#"{{"bg",file="zbg",ease="none",speed=80000,sync=0,y=-360,y2=360}}"#);
+    let layer = base_background_layer_from_command(&command, false).unwrap();
+    assert_eq!(image_layer_transform_at(&layer, 999.0).1, 360.0);
+
+    let mut visible = empty_scene("old");
+    let mut destination = visible.clone();
+    destination.background = None;
+    destination.base_background_layer = Some(layer);
+    let mut pending = Some(destination);
+    commit_pending_scene(&mut visible, &mut pending, 42.0).unwrap();
+    let presented = visible.base_background_layer.as_ref().unwrap();
+    assert_eq!(presented.tween.started, Some(42.0));
+    assert_eq!(image_layer_transform_at(presented, 42.0).1, 360.0);
+    assert_eq!(image_layer_transform_at(presented, 82.0).1, 0.0);
+}
+
+#[test]
+fn skipped_background_tween_uses_native_terminal_values() {
+    let command = background_command(
+        r#"{{"bg",file="zbg",speed=120000,x=-640,x2=640,y=100,y2=-100,z2=120,zoom=100}}"#,
+    );
+    let layer = base_background_layer_from_command(&command, true).unwrap();
+    assert_eq!(image_layer_transform_at(&layer, 0.0), (-640.0, 100.0, 1.0));
+    assert_eq!(layer.tween, ImageTween::default());
+}
+
+#[test]
+fn old_save_without_background_tween_fields_remains_deserializable() {
+    let json = r#"{
+        "script":"start", "block":0, "background":"image/bg/bg001.png",
+        "background_layers":[{"id":5,"file":"cinema01","path":":sys/","x":0.0,"y":0.0,"zoom":1.0,"alpha":1.0}],
+        "foregrounds":[]
+    }"#;
+    let save: SaveData = serde_json::from_str(json).unwrap();
+
+    assert!(save.base_background_layer.is_none());
+    assert_eq!(save.background_layers[0].tween, ImageTween::default());
+    assert_eq!(save.background_layers[0].base_x, 0.0);
 }
 
 #[test]
@@ -284,6 +620,56 @@ fn foreground_type_replacement_does_not_change_composition() {
         &addition
     ));
     assert!(foreground_changes_composition(&[existing], &removal));
+}
+
+#[test]
+fn foreground_face_replacement_updates_without_composition_change() {
+    let original = foreground_command(
+        r#"{{"fg",ch="妃愛",file="hiy_z1a0500",face="a0010",id=13,mode=3,path=":fg/hiy/z1/"}}"#,
+    );
+    let replacement = foreground_command(
+        r#"{{"fg",ch="妃愛",file="hiy_z1a0510",face="a0041",id=13,mode=3,path=":fg/hiy/z1/"}}"#,
+    );
+    let mut scene = empty_scene("bg001");
+    let mut portraits = HashMap::new();
+    apply_foreground_to(&mut scene.foregrounds, &mut portraits, &original);
+
+    assert!(!foreground_changes_scene_composition(&scene, &replacement));
+    apply_foreground_to(&mut scene.foregrounds, &mut portraits, &replacement);
+
+    assert_eq!(scene.foregrounds.len(), 1);
+    assert_eq!(scene.foregrounds[0].file, "hiy_z1a0510");
+    assert_eq!(scene.foregrounds[0].face.as_deref(), Some("a0041"));
+    assert_eq!(portraits["妃愛"].file, "hiy_noa0510");
+    assert_eq!(portraits["妃愛"].face.as_deref(), Some("a0041"));
+}
+
+#[test]
+fn framed_foreground_face_replacement_is_not_a_composition_change() {
+    let replacement = foreground_command(
+        r#"{{"fg",ch="妃愛",file="hiy_z1a0510",face="a0041",id=13,mode=3,path=":fg/hiy/z1/"}}"#,
+    );
+    let mut scene = empty_scene("bg001");
+    scene.framed_foregrounds.push(FramedForeground {
+        frame: "frame_ctr".to_owned(),
+        character: Some("妃愛".to_owned()),
+        background_file: "frame_bg".to_owned(),
+        background_path: ":fgf/".to_owned(),
+        foreground: Some(Layer {
+            id: 13,
+            character: Some("妃愛".to_owned()),
+            file: "hiy_z1a0500".to_owned(),
+            face: Some("a0010".to_owned()),
+            path: ":fg/hiy/z1/".to_owned(),
+            x: 0.0,
+            y: 0.0,
+        }),
+        started: 0.0,
+        duration: 0.25,
+        entry_x: 0.0,
+    });
+
+    assert!(!foreground_changes_scene_composition(&scene, &replacement));
 }
 
 #[test]
@@ -471,6 +857,160 @@ fn evaluates_artemis_route_conditions() {
     assert!(!evaluate_flag_condition(&flags, "danger()"));
 }
 
+fn test_choice(
+    number: usize,
+    expression: Option<&str>,
+    file: Option<&str>,
+    label: Option<&str>,
+) -> Choice {
+    Choice {
+        text: format!("choice {number}"),
+        target_file: file.map(str::to_owned),
+        target_label: label.map(str::to_owned),
+        expression: expression.map(str::to_owned),
+        condition: None,
+        number,
+    }
+}
+
+#[test]
+fn nine_h_scene_auto_selects_follow_finish01_boundaries() {
+    let corpus = [
+        ("あすみhシーン01.ast", "select_03h_01"),
+        ("あすみhシーン02_01.ast", "select_03h_02_01"),
+        ("あすみhシーン02_02.ast", "select_03h_02_02"),
+        ("あすみhシーン03.ast", "select_03h_03"),
+        ("妃愛hシーン04.ast", "select_01_04"),
+        ("妃愛hシーン06.ast", "select_01h_06"),
+        ("華乃hシーン03.ast", "tes"),
+        ("華乃hシーン05.ast", "select_05h"),
+        ("詩桜hシーン04.ast", "select_04h_04"),
+    ];
+    let choices = [
+        test_choice(1, None, None, Some("label01")),
+        test_choice(2, None, None, Some("label02")),
+    ];
+
+    for (script, select_name) in corpus {
+        for (finish01, expected_number) in [(0, Some(1)), (1, Some(2)), (2, None)] {
+            let actual_number = auto_choice_number(Some(1), finish01);
+            assert_eq!(
+                actual_number, expected_number,
+                "{script} select={select_name} finish01={finish01}"
+            );
+            assert_eq!(
+                actual_number
+                    .and_then(|number| choice_by_number(&choices, number))
+                    .map(|choice| choice.number),
+                expected_number,
+                "{script} select={select_name} must map to its original choice number"
+            );
+        }
+    }
+}
+
+#[test]
+fn non_auto_and_unknown_auto_modes_always_wait_for_manual_selection() {
+    for auto in [None, Some(0), Some(2)] {
+        for finish01 in 0..=2 {
+            assert_eq!(auto_choice_number(auto, finish01), None);
+        }
+    }
+}
+
+#[test]
+fn choice_focus_starts_empty_and_moves_in_native_direction() {
+    assert_eq!(move_choice_focus(None, 3, -1), Some(2));
+    assert_eq!(move_choice_focus(None, 3, 1), Some(0));
+    assert_eq!(move_choice_focus(Some(1), 3, -1), Some(0));
+    assert_eq!(move_choice_focus(Some(1), 3, 1), Some(2));
+}
+
+#[test]
+fn choice_focus_wraps_at_both_edges_and_handles_no_choices() {
+    assert_eq!(move_choice_focus(Some(0), 3, -1), Some(2));
+    assert_eq!(move_choice_focus(Some(2), 3, 1), Some(0));
+    assert_eq!(move_choice_focus(None, 0, 1), None);
+    assert_eq!(move_choice_focus(Some(4), 3, 0), None);
+}
+
+#[test]
+fn focused_choice_confirmation_resolves_file_label_and_number_destinations() {
+    let choices = [
+        test_choice(1, None, Some("next.ast"), Some("entry")),
+        test_choice(2, None, None, Some("local")),
+        test_choice(3, None, None, None),
+    ];
+    let expected = [
+        ChoiceDestination::Script {
+            file: "next.ast".to_owned(),
+            label: Some("entry".to_owned()),
+        },
+        ChoiceDestination::Label("local".to_owned()),
+        ChoiceDestination::Number(3),
+    ];
+
+    for (focus, destination) in expected.into_iter().enumerate() {
+        let selected = choices.get(focus).expect("focused choice must exist");
+        assert_eq!(resolve_choice(selected).destination, destination);
+    }
+}
+
+#[test]
+fn manual_and_auto_choices_share_expression_and_jump_resolution() {
+    let cases = [
+        (
+            test_choice(1, Some("f.route=1"), Some("next.ast"), Some("label01")),
+            ChoiceResolution {
+                expression: Some("f.route=1".to_owned()),
+                destination: ChoiceDestination::Script {
+                    file: "next.ast".to_owned(),
+                    label: Some("label01".to_owned()),
+                },
+            },
+        ),
+        (
+            test_choice(2, Some("f.route=2"), None, Some("label02")),
+            ChoiceResolution {
+                expression: Some("f.route=2".to_owned()),
+                destination: ChoiceDestination::Label("label02".to_owned()),
+            },
+        ),
+        (
+            test_choice(2, Some("f.route=2"), None, None),
+            ChoiceResolution {
+                expression: Some("f.route=2".to_owned()),
+                destination: ChoiceDestination::Number(2),
+            },
+        ),
+    ];
+
+    for (choice, expected) in cases {
+        let manual_resolution = resolve_choice(&choice);
+        let auto_resolution = choice_by_number(std::slice::from_ref(&choice), choice.number)
+            .map(|selected| resolve_choice(&selected))
+            .unwrap();
+        let mut manual_flags = HashMap::new();
+        let mut auto_flags = HashMap::new();
+        assert!(
+            manual_resolution
+                .expression
+                .as_deref()
+                .is_some_and(|expression| evaluate_flag_expression(&mut manual_flags, expression))
+        );
+        assert!(
+            auto_resolution
+                .expression
+                .as_deref()
+                .is_some_and(|expression| evaluate_flag_expression(&mut auto_flags, expression))
+        );
+
+        assert_eq!(manual_resolution, expected);
+        assert_eq!(auto_resolution, expected);
+        assert_eq!(manual_flags, auto_flags);
+    }
+}
+
 #[test]
 fn deduplicates_warnings_per_script_and_feature() {
     let mut warnings = HashSet::new();
@@ -551,4 +1091,160 @@ fn reads_staff_roll_timing_from_sli_labels() {
         let duration = staff_roll_duration(&assets, "bgm_hiy").unwrap();
         assert!(duration > 240.0 && duration < 250.0);
     }
+}
+
+fn test_bgm(track: &str, key: &str, gain: f32) -> BgmPlayback {
+    BgmPlayback {
+        logical_track: track.to_owned(),
+        active_key: key.to_owned(),
+        continuation: None,
+        continue_at: None,
+        loop_continuation: false,
+        gain,
+        pan: 0.0,
+        tween: None,
+    }
+}
+
+#[test]
+fn same_bgm_update_preserves_playback_position_and_tweens_gain() {
+    let mut playback = test_bgm("bgm98", "sound/bgm/bgm98.ogg", 1.0);
+    let active_key = playback.active_key.clone();
+
+    playback.update_same_track(0.25, Some(-0.5), 1_500.0, 10.0);
+
+    assert_eq!(playback.active_key, active_key);
+    assert_eq!(playback.pan, -0.5);
+    assert!((playback.gain_at(10.75) - 0.625).abs() < f32::EPSILON);
+    assert_eq!(playback.gain_at(11.5), 0.25);
+}
+
+#[test]
+fn three_second_bgm_stop_keeps_playback_until_fade_completion() {
+    let mut playback = test_bgm("bgm01", "sound/bgm/bgm01.ogg", 0.8);
+    playback.tween_gain(0.0, 3_000.0, 20.0, true);
+    let tween = playback.tween.unwrap();
+
+    assert!(!tween.is_complete(22.999));
+    assert!(playback.gain_at(22.0) > 0.0);
+    assert!(tween.is_complete(23.0));
+    assert_eq!(playback.gain_at(23.0), 0.0);
+    assert!(tween.stop_when_complete);
+}
+
+#[test]
+fn crossfade_tracks_old_and_new_gain_in_parallel() {
+    let mut old = test_bgm("bgm98", "sound/bgm/bgm98.ogg", 0.25);
+    let mut new = test_bgm("bgm26", "sound/bgm/bgm26.ogg", 0.0);
+    old.tween_gain(0.0, 1_000.0, 30.0, true);
+    new.tween_gain(0.25, 1_000.0, 30.0, false);
+
+    assert!((old.gain_at(30.5) - 0.125).abs() < f32::EPSILON);
+    assert!((new.gain_at(30.5) - 0.125).abs() < f32::EPSILON);
+    assert!(old.tween.unwrap().is_complete(31.0));
+    assert!(!new.tween.unwrap().stop_when_complete);
+}
+
+#[test]
+fn intro_to_loop_continuation_preserves_active_fade_state() {
+    let mut playback = test_bgm("bgm_split", "sound/bgm/bgm_split_a.ogg", 0.0);
+    playback.continuation = Some("sound/bgm/bgm_split_b.ogg".to_owned());
+    playback.continue_at = Some(41.0);
+    playback.loop_continuation = true;
+    playback.tween_gain(1.0, 1_500.0, 40.0, false);
+    let gain_at_transition = playback.gain_at(41.0);
+
+    assert!(playback.take_continuation_if_due(40.999).is_none());
+    playback.active_key = playback.take_continuation_if_due(41.0).unwrap();
+
+    assert_eq!(playback.active_key, "sound/bgm/bgm_split_b.ogg");
+    assert_eq!(playback.gain_at(41.0), gain_at_transition);
+    assert_eq!(playback.gain_at(41.5), 1.0);
+}
+
+fn test_effect(id: i64, gain: f32) -> (i64, EffectPlayback) {
+    (
+        id,
+        EffectPlayback {
+            logical_file: format!("se{id}"),
+            active_key: format!("sound/se/se{id}.ogg"),
+            gain,
+            tween: None,
+            continued: false,
+        },
+    )
+}
+
+#[test]
+fn half_second_audio_stop_keeps_state_until_fade_endpoint() {
+    let (_, mut playback) = test_effect(1, 0.8);
+    playback.tween_gain(0.0, 500.0, 10.0, true);
+    let tween = playback.tween.unwrap();
+
+    assert!((playback.gain_at(10.25) - 0.4).abs() < f32::EPSILON);
+    assert!(!tween.is_complete(10.499));
+    assert!(tween.is_complete(10.5));
+    assert_eq!(playback.gain_at(10.5), 0.0);
+}
+
+#[test]
+fn three_second_audio_stop_keeps_state_until_fade_endpoint() {
+    let (_, mut playback) = test_effect(1, 0.9);
+    playback.tween_gain(0.0, 3_000.0, 20.0, true);
+    let tween = playback.tween.unwrap();
+
+    assert!((playback.gain_at(21.5) - 0.45).abs() < f32::EPSILON);
+    assert!(!tween.is_complete(22.999));
+    assert!(tween.is_complete(23.0));
+    assert_eq!(playback.gain_at(23.0), 0.0);
+}
+
+#[test]
+fn stopping_one_effect_id_does_not_change_another() {
+    let (first_id, mut first) = test_effect(1, 0.8);
+    let (second_id, second) = test_effect(2, 0.6);
+    first.tween_gain(0.0, 500.0, 30.0, true);
+    let effects = HashMap::from([(first_id, first), (second_id, second)]);
+
+    assert!(effects[&1].tween.unwrap().stop_when_complete);
+    assert!(effects[&2].tween.is_none());
+    assert_eq!(effects[&2].gain_at(30.25), 0.6);
+}
+
+#[test]
+fn continuing_same_loop_effect_preserves_active_sound_key() {
+    let (_, mut playback) = test_effect(1, 0.7);
+    let active_key = playback.active_key.clone();
+
+    playback.continue_same_target(0.4, 500.0, 40.0);
+
+    assert_eq!(playback.active_key, active_key);
+    assert!(playback.continued);
+    assert!((playback.gain_at(40.25) - 0.55).abs() < f32::EPSILON);
+}
+
+#[test]
+fn voice_duck_gain_restores_to_original_bgm_target() {
+    let mut playback = test_bgm("bgm01", "sound/bgm/bgm01.ogg", 0.8);
+    let restore_gain = playback.gain;
+    playback.tween_gain(playback.gain * 0.5, 100.0, 50.0, false);
+    assert_eq!(playback.gain_at(50.1), 0.4);
+
+    playback.tween_gain(restore_gain, 500.0, 50.1, false);
+    assert!((playback.gain_at(50.35) - 0.6).abs() < f32::EPSILON);
+    assert_eq!(playback.gain_at(50.6), restore_gain);
+}
+
+#[test]
+fn voice_ducks_only_matching_character_loop_voice() {
+    assert_eq!(loop_voice_effective_gain("asu", Some("asu"), 0.7), 0.0);
+    assert_eq!(loop_voice_effective_gain("hiy", Some("asu"), 0.7), 0.7);
+    assert_eq!(loop_voice_effective_gain("asu", None, 0.7), 0.7);
+}
+
+#[test]
+fn audio_gain_tween_uses_explicit_time_without_runtime_clock() {
+    let tween = AudioGainTween::new(1.0, 0.0, 500.0, 60.0, true);
+    assert_eq!(tween.value_at(60.25), 0.5);
+    assert!(tween.is_complete(60.5));
 }

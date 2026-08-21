@@ -4,7 +4,7 @@ const FRAME_MASK_VERTEX: &str = r#"#version 100
 attribute vec3 position;
 attribute vec2 texcoord;
 attribute vec4 color0;
-varying lowp vec2 uv;
+varying mediump vec2 uv;
 varying lowp vec4 color;
 uniform mat4 Model;
 uniform mat4 Projection;
@@ -15,7 +15,7 @@ void main() {
 }"#;
 
 const FRAME_MASK_FRAGMENT: &str = r#"#version 100
-varying lowp vec2 uv;
+varying mediump vec2 uv;
 varying lowp vec4 color;
 uniform sampler2D Texture;
 uniform sampler2D FrameMask;
@@ -23,6 +23,26 @@ void main() {
     lowp vec4 source = texture2D(Texture, uv) * color;
     lowp float mask = texture2D(FrameMask, uv).r;
     gl_FragColor = vec4(source.rgb, source.a * mask);
+}"#;
+
+const TRANSITION_MASK_FRAGMENT: &str = r#"#version 100
+varying mediump vec2 uv;
+varying lowp vec4 color;
+uniform sampler2D Texture;
+uniform sampler2D RuleMask;
+uniform mediump float Progress;
+uniform mediump float Vague;
+void main() {
+    lowp vec4 destination = texture2D(Texture, uv) * color;
+    mediump float rule = texture2D(RuleMask, uv).r * 255.0;
+    mediump float progress = clamp(Progress, 0.0, 1.0);
+    mediump float threshold = progress * (255.0 + max(Vague, 0.0));
+    mediump float mask = progress <= 0.0 ? 0.0 : (progress >= 1.0 ? 1.0 : (
+        Vague <= 0.0
+            ? step(rule, threshold)
+            : clamp((threshold - rule) / Vague, 0.0, 1.0)
+    ));
+    gl_FragColor = vec4(destination.rgb, destination.a * mask);
 }"#;
 
 impl Engine {
@@ -42,11 +62,16 @@ impl Engine {
                 continue;
             };
             if let Some(texture) = self.texture(&key).await {
-                let size = vec2(texture.width(), texture.height()) * layer.zoom;
+                let (x, y, zoom) = image_layer_transform_at(layer, now);
+                let size = vec2(texture.width(), texture.height()) * zoom;
+                let position = vec2(
+                    layer.base_x + x + layer.anchor_x * (1.0 - zoom),
+                    layer.base_y + y + layer.anchor_y * (1.0 - zoom),
+                );
                 draw_texture_ex(
                     &texture,
-                    layer.x,
-                    layer.y,
+                    position.x,
+                    position.y,
                     Color::new(1.0, 1.0, 1.0, alpha * layer.alpha),
                     DrawTextureParams {
                         dest_size: Some(size),
@@ -160,18 +185,13 @@ impl Engine {
         }
     }
 
-    pub(super) async fn draw_scene(
-        &mut self,
-        background: Option<String>,
-        layers: Vec<Layer>,
-        background_layers: Vec<ImageLayer>,
-        framed_foregrounds: Vec<FramedForeground>,
-        now: f64,
-        alpha: f32,
-    ) {
+    pub(super) async fn draw_scene(&mut self, scene: &SceneSnapshot, now: f64, alpha: f32) {
         let tint = Color::new(1.0, 1.0, 1.0, alpha);
-        if let Some(key) = background
-            && let Some(texture) = self.texture(&key).await
+        if let Some(layer) = &scene.base_background_layer {
+            self.draw_background_layers(std::slice::from_ref(layer), false, now, alpha)
+                .await;
+        } else if let Some(key) = &scene.background
+            && let Some(texture) = self.texture(key).await
         {
             draw_texture_ex(
                 &texture,
@@ -184,9 +204,9 @@ impl Engine {
                 },
             );
         }
-        self.draw_background_layers(&background_layers, false, now, alpha)
+        self.draw_background_layers(&scene.background_layers, false, now, alpha)
             .await;
-        for layer in layers {
+        for layer in &scene.foregrounds {
             let Some(body_key) = self.resolve_image(&layer.file, &layer.path) else {
                 continue;
             };
@@ -212,10 +232,79 @@ impl Engine {
                 }
             }
         }
-        self.draw_background_layers(&background_layers, true, now, alpha)
+        self.draw_background_layers(&scene.background_layers, true, now, alpha)
             .await;
-        self.draw_framed_foregrounds(&framed_foregrounds, now, alpha)
+        self.draw_framed_foregrounds(&scene.framed_foregrounds, now, alpha)
             .await;
+    }
+
+    async fn draw_rule_transition(
+        &mut self,
+        destination: SceneSnapshot,
+        rule_key: &str,
+        progress: f32,
+        vague: f32,
+        now: f64,
+    ) {
+        let target = self
+            .transition_render_target
+            .get_or_insert_with(|| render_target(STAGE_W as u32, STAGE_H as u32))
+            .clone();
+        target.texture.set_filter(FilterMode::Linear);
+        let mut target_camera = stage_camera();
+        target_camera.render_target = Some(target.clone());
+        set_camera(&target_camera);
+        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
+        self.draw_scene(&destination, now, 1.0).await;
+        set_camera(&stage_camera());
+
+        if self.transition_mask_material.is_none() {
+            let pipeline_params = PipelineParams {
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            };
+            self.transition_mask_material = load_material(
+                ShaderSource::Glsl {
+                    vertex: FRAME_MASK_VERTEX,
+                    fragment: TRANSITION_MASK_FRAGMENT,
+                },
+                MaterialParams {
+                    textures: vec!["RuleMask".to_owned()],
+                    uniforms: vec![
+                        UniformDesc::new("Progress", UniformType::Float1),
+                        UniformDesc::new("Vague", UniformType::Float1),
+                    ],
+                    pipeline_params,
+                },
+            )
+            .ok();
+        }
+        let Some(material) = self.transition_mask_material.clone() else {
+            return;
+        };
+        let Some(rule) = self.texture(rule_key).await else {
+            return;
+        };
+        material.set_texture("RuleMask", rule);
+        material.set_uniform("Progress", progress);
+        material.set_uniform("Vague", vague);
+        gl_use_material(&material);
+        draw_texture_ex(
+            &target.texture,
+            0.0,
+            0.0,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                flip_y: true,
+                ..Default::default()
+            },
+        );
+        gl_use_default_material();
     }
 
     pub(super) async fn draw(&mut self, view: Viewport, font: Option<&Font>) {
@@ -235,39 +324,32 @@ impl Engine {
         camera.target -= quake_offset;
         set_camera(&camera);
         let transition = self.transition.clone().and_then(|effect| {
-            let progress = ((now - effect.started) / IMAGE_TRANSITION_SECONDS).clamp(0.0, 1.0);
-            (progress < 1.0).then_some((effect.source, progress as f32))
+            let progress =
+                runtime::transition_progress(effect.started, effect.duration, now) as f32;
+            (progress < 1.0).then_some((effect, progress))
         });
-        if let Some((source, progress)) = transition {
-            self.draw_scene(
-                source.background,
-                source.foregrounds,
-                source.background_layers,
-                source.framed_foregrounds,
-                now,
-                1.0,
-            )
-            .await;
-            self.draw_scene(
-                self.background.clone(),
-                self.foregrounds.clone(),
-                self.background_layers.clone(),
-                self.framed_foregrounds.clone(),
-                now,
-                progress,
-            )
-            .await;
+        if let Some((effect, progress)) = transition {
+            self.draw_scene(&effect.source, now, 1.0).await;
+            let destination = self.scene_snapshot();
+            match effect.kind {
+                TransitionKind::CrossFade => {
+                    self.draw_scene(&destination, now, progress).await;
+                }
+                TransitionKind::Rule { texture } => {
+                    self.draw_rule_transition(destination, &texture, progress, effect.vague, now)
+                        .await;
+                }
+            }
         } else {
-            self.transition = None;
-            self.draw_scene(
-                self.background.clone(),
-                self.foregrounds.clone(),
-                self.background_layers.clone(),
-                self.framed_foregrounds.clone(),
-                now,
-                1.0,
-            )
-            .await;
+            if self
+                .transition
+                .as_ref()
+                .is_some_and(|effect| !effect.blocking)
+            {
+                self.transition = None;
+            }
+            let scene = self.scene_snapshot();
+            self.draw_scene(&scene, now, 1.0).await;
         }
         self.layer_animations
             .retain(|animation| now - animation.started < animation.duration);
@@ -350,6 +432,13 @@ impl Engine {
         let width = 760.0;
         let height = 64.0;
         let start_y = (STAGE_H - self.choices.len() as f32 * 78.0) * 0.5;
+        let mouse = mouse_stage_position();
+        let mouse_moved = self.choice_mouse_position != Some(mouse);
+        let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
+        if mouse_moved {
+            self.focused_choice = None;
+            self.choice_mouse_position = Some(mouse);
+        }
         for (index, choice) in self.choices.iter().enumerate() {
             let rect = Rect::new(
                 (STAGE_W - width) * 0.5,
@@ -357,13 +446,17 @@ impl Engine {
                 width,
                 height,
             );
-            let hovered = rect.contains(mouse_stage_position());
+            let hovered = rect.contains(mouse);
+            if hovered && (mouse_moved || mouse_clicked) {
+                self.focused_choice = Some(index);
+            }
+            let focused = self.focused_choice == Some(index);
             draw_rectangle(
                 rect.x,
                 rect.y,
                 rect.w,
                 rect.h,
-                if hovered {
+                if focused {
                     Color::new(0.25, 0.35, 0.55, 0.96)
                 } else {
                     Color::new(0.08, 0.10, 0.16, 0.94)
@@ -378,27 +471,9 @@ impl Engine {
                 font,
                 WHITE,
             );
-            if hovered && is_mouse_button_pressed(MouseButton::Left) {
+            if hovered && mouse_clicked {
                 let selected = choice.clone();
-                self.choices.clear();
-                self.wait = WaitState::None;
-                if let Some(expression) = selected.expression.as_deref()
-                    && !evaluate_flag_expression(&mut self.flags, expression)
-                {
-                    self.status = format!("Unsupported choice expression: {expression}");
-                }
-                if let Some(file) = selected.target_file {
-                    if let Err(error) = self
-                        .switch_script(&file, selected.target_label.as_deref())
-                        .await
-                    {
-                        self.status = format!("Failed to open choice destination: {error}");
-                    }
-                } else if let Some(label) = selected.target_label {
-                    self.jump_label(&label);
-                } else {
-                    self.flags.insert("f.s".to_owned(), selected.number as f64);
-                }
+                self.confirm_choice(selected).await;
                 break;
             }
         }

@@ -11,6 +11,7 @@ impl Engine {
             block: self.position.block,
             command: self.position.command,
             background: self.background.clone(),
+            base_background_layer: self.base_background_layer.clone(),
             background_layers: self.background_layers.clone(),
             foregrounds: self
                 .foregrounds
@@ -39,6 +40,7 @@ impl Engine {
                 .map_or(0, |block| block.commands.len()),
         );
         self.background = data.background;
+        self.base_background_layer = data.base_background_layer;
         self.background_layers = data.background_layers;
         self.foregrounds = data
             .foregrounds
@@ -65,6 +67,8 @@ impl Engine {
         self.flags = data.flags;
         self.save_title = data.save_title;
         self.unlocked_scenes = data.unlocked_scenes;
+        self.pending_scene_snapshot = None;
+        self.transition = None;
         self.wait = WaitState::None;
         Ok(())
     }

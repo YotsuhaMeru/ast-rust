@@ -1,14 +1,17 @@
 mod assets;
 mod ast;
 mod engine;
+mod flowchart;
 mod parser;
 
 use anyhow::{Context, Result};
 use artemis_ast_runtime::pfs;
 use assets::AssetSource;
 use engine::{Engine, discover_scripts};
+use flowchart::FlowGraph;
 use macroquad::prelude::*;
 use std::{
+    collections::HashMap,
     env,
     path::{Path, PathBuf},
 };
@@ -68,6 +71,8 @@ async fn run() -> Result<()> {
         .ok()
         .and_then(|bytes| load_ttf_font_from_bytes(&bytes).ok());
 
+    let scripts = discover_scripts(&assets).context("failed to list AST scripts")?;
+    let flowchart = FlowGraph::load(&assets, &scripts).context("failed to build flowchart")?;
     let explicit_script = if explicit_source.is_some() {
         arguments.get(1).cloned()
     } else {
@@ -75,7 +80,7 @@ async fn run() -> Result<()> {
     };
     let script = match explicit_script {
         Some(script) => script,
-        None => launcher(&assets, font.as_ref()).await?,
+        None => launcher(&scripts, &flowchart, font.as_ref()).await?,
     };
     Engine::load(assets, &script)?.run(font.as_ref()).await
 }
@@ -85,124 +90,417 @@ fn default_asset_source() -> PathBuf {
     if archive.is_file() {
         archive
     } else {
-        PathBuf::from("original_unpackedgame_files")
+        PathBuf::from("unpacked_assets")
     }
 }
 
-async fn launcher(assets: &AssetSource, font: Option<&Font>) -> Result<String> {
-    let scripts = discover_scripts(assets).context("failed to list AST scripts")?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LauncherPage {
+    Scripts,
+    Flowchart,
+}
+
+async fn launcher(scripts: &[String], graph: &FlowGraph, font: Option<&Font>) -> Result<String> {
     anyhow::ensure!(!scripts.is_empty(), "no .ast scripts found");
+    let mut page = LauncherPage::Scripts;
     let mut selected = scripts
         .iter()
         .position(|name| name == "gamestart.ast")
         .unwrap_or(0);
+    let mut flow_selected = graph
+        .nodes
+        .iter()
+        .position(|node| node.script == "gamestart.ast")
+        .unwrap_or(0);
     let mut scroll = selected.saturating_sub(5);
+    let mut flow_offset = vec2(40.0, 30.0);
     let visible = 13usize;
 
     loop {
-        if is_key_pressed(KeyCode::Up) {
-            selected = selected.saturating_sub(1);
+        let scripts_tab = Rect::new(65.0, 105.0, 190.0, 42.0);
+        let flowchart_tab = Rect::new(265.0, 105.0, 190.0, 42.0);
+        let mouse = vec2(mouse_position().0, mouse_position().1);
+        if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::F) {
+            page = match page {
+                LauncherPage::Scripts => LauncherPage::Flowchart,
+                LauncherPage::Flowchart => LauncherPage::Scripts,
+            };
         }
-        if is_key_pressed(KeyCode::Down) {
-            selected = (selected + 1).min(scripts.len() - 1);
-        }
-        if is_key_pressed(KeyCode::PageUp) {
-            selected = selected.saturating_sub(visible);
-        }
-        if is_key_pressed(KeyCode::PageDown) {
-            selected = (selected + visible).min(scripts.len() - 1);
-        }
-        if selected < scroll {
-            scroll = selected;
-        }
-        if selected >= scroll + visible {
-            scroll = selected + 1 - visible;
-        }
-        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
-            return Ok(scripts[selected].clone());
+        if is_mouse_button_pressed(MouseButton::Left) {
+            if scripts_tab.contains(mouse) {
+                page = LauncherPage::Scripts;
+            } else if flowchart_tab.contains(mouse) {
+                page = LauncherPage::Flowchart;
+            }
         }
         if is_key_pressed(KeyCode::Escape) {
-            anyhow::bail!("launcher closed");
+            if page == LauncherPage::Flowchart {
+                page = LauncherPage::Scripts;
+            } else {
+                anyhow::bail!("launcher closed");
+            }
         }
 
         clear_background(Color::new(0.025, 0.035, 0.065, 1.0));
+        draw_launcher_header(font, page, scripts_tab, flowchart_tab);
+        let chosen = match page {
+            LauncherPage::Scripts => {
+                draw_script_launcher(scripts, font, &mut selected, &mut scroll, visible)
+            }
+            LauncherPage::Flowchart => {
+                draw_flowchart_launcher(graph, font, &mut flow_selected, &mut flow_offset, mouse)
+            }
+        };
+        if let Some(script) = chosen {
+            return Ok(script);
+        }
+        next_frame().await;
+    }
+}
+
+fn draw_launcher_header(
+    font: Option<&Font>,
+    page: LauncherPage,
+    scripts_tab: Rect,
+    flowchart_tab: Rect,
+) {
+    draw_text_ex(
+        "Artemis AST — Native Rust Runtime",
+        65.0,
+        72.0,
+        TextParams {
+            font,
+            font_size: 36,
+            color: WHITE,
+            ..Default::default()
+        },
+    );
+    for (rect, label, active) in [
+        (scripts_tab, "シナリオ一覧", page == LauncherPage::Scripts),
+        (
+            flowchart_tab,
+            "フローチャート",
+            page == LauncherPage::Flowchart,
+        ),
+    ] {
+        draw_rectangle(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            if active {
+                Color::new(0.18, 0.40, 0.68, 1.0)
+            } else {
+                Color::new(0.08, 0.12, 0.20, 1.0)
+            },
+        );
+        draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, LIGHTGRAY);
         draw_text_ex(
-            "Artemis AST — Native Rust Runtime",
-            70.0,
-            75.0,
+            label,
+            rect.x + 18.0,
+            rect.y + 29.0,
             TextParams {
                 font,
-                font_size: 37,
+                font_size: 22,
+                color: WHITE,
+                ..Default::default()
+            },
+        );
+    }
+    draw_text_ex(
+        "Tab / F: 画面切替",
+        1020.0,
+        134.0,
+        TextParams {
+            font,
+            font_size: 17,
+            color: GRAY,
+            ..Default::default()
+        },
+    );
+}
+
+fn draw_script_launcher(
+    scripts: &[String],
+    font: Option<&Font>,
+    selected: &mut usize,
+    scroll: &mut usize,
+    visible: usize,
+) -> Option<String> {
+    if is_key_pressed(KeyCode::Up) {
+        *selected = selected.saturating_sub(1);
+    }
+    if is_key_pressed(KeyCode::Down) {
+        *selected = (*selected + 1).min(scripts.len() - 1);
+    }
+    if is_key_pressed(KeyCode::PageUp) {
+        *selected = selected.saturating_sub(visible);
+    }
+    if is_key_pressed(KeyCode::PageDown) {
+        *selected = (*selected + visible).min(scripts.len() - 1);
+    }
+    if *selected < *scroll {
+        *scroll = *selected;
+    }
+    if *selected >= *scroll + visible {
+        *scroll = *selected + 1 - visible;
+    }
+    if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+        return Some(scripts[*selected].clone());
+    }
+    let mouse = vec2(mouse_position().0, mouse_position().1);
+    for (row, index) in (*scroll..scripts.len().min(*scroll + visible)).enumerate() {
+        let y = 169.0 + row as f32 * 39.0;
+        let rect = Rect::new(65.0, y, 840.0, 34.0);
+        let hovered = rect.contains(mouse);
+        if hovered {
+            *selected = index;
+        }
+        if index == *selected {
+            draw_rectangle(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                Color::new(0.18, 0.32, 0.55, 0.9),
+            );
+        }
+        draw_text_ex(
+            &scripts[index],
+            82.0,
+            y + 25.0,
+            TextParams {
+                font,
+                font_size: 22,
+                color: if index == *selected { WHITE } else { LIGHTGRAY },
+                ..Default::default()
+            },
+        );
+        if hovered && is_mouse_button_pressed(MouseButton::Left) {
+            return Some(scripts[index].clone());
+        }
+    }
+    draw_text_ex(
+        format!("{} / {}", *selected + 1, scripts.len()),
+        930.0,
+        690.0,
+        TextParams {
+            font,
+            font_size: 20,
+            color: GRAY,
+            ..Default::default()
+        },
+    );
+    None
+}
+
+fn draw_flowchart_launcher(
+    graph: &FlowGraph,
+    font: Option<&Font>,
+    selected: &mut usize,
+    offset: &mut Vec2,
+    mouse: Vec2,
+) -> Option<String> {
+    const NODE_W: f32 = 270.0;
+    const NODE_H: f32 = 60.0;
+    const COLUMN_W: f32 = 380.0;
+    const ROW_H: f32 = 86.0;
+    let canvas = Rect::new(20.0, 158.0, 1240.0, 542.0);
+    let mut row_counts = HashMap::new();
+    for node in &graph.nodes {
+        *row_counts.entry(node.depth).or_insert(0usize) += 1;
+    }
+    let max_depth = graph.nodes.iter().map(|node| node.depth).max().unwrap_or(0);
+    let max_rows = row_counts.values().copied().max().unwrap_or(1);
+    let content_width = max_depth as f32 * COLUMN_W + NODE_W;
+    let content_height = max_rows as f32 * ROW_H - (ROW_H - NODE_H);
+    let speed = if is_key_down(KeyCode::LeftShift) {
+        18.0
+    } else {
+        8.0
+    };
+    offset.x += speed
+        * (i32::from(is_key_down(KeyCode::Right)) - i32::from(is_key_down(KeyCode::Left))) as f32;
+    offset.y += speed
+        * (i32::from(is_key_down(KeyCode::Down)) - i32::from(is_key_down(KeyCode::Up))) as f32;
+    let wheel = mouse_wheel().1.clamp(-3.0, 3.0);
+    offset.y += wheel * 28.0;
+    offset.x = offset
+        .x
+        .clamp((canvas.w - content_width - 40.0).min(40.0), 40.0);
+    offset.y = offset
+        .y
+        .clamp((canvas.h - content_height - 40.0).min(30.0), 30.0);
+
+    let mut rows = HashMap::new();
+    let positions = graph
+        .nodes
+        .iter()
+        .map(|node| {
+            let row = rows.entry(node.depth).or_insert(0usize);
+            let position = vec2(
+                canvas.x + offset.x + node.depth as f32 * COLUMN_W,
+                canvas.y + offset.y + *row as f32 * ROW_H,
+            );
+            *row += 1;
+            position
+        })
+        .collect::<Vec<_>>();
+
+    draw_rectangle(
+        canvas.x,
+        canvas.y,
+        canvas.w,
+        canvas.h,
+        Color::new(0.018, 0.025, 0.045, 1.0),
+    );
+    for (edge_index, edge) in graph.edges.iter().enumerate() {
+        let from = positions[edge.from] + vec2(NODE_W, NODE_H * 0.5);
+        let to = positions[edge.to] + vec2(0.0, NODE_H * 0.5);
+        if !canvas.contains(from) && !canvas.contains(to) {
+            continue;
+        }
+        let related = edge.from == *selected || edge.to == *selected;
+        let route_x = if to.x > from.x + 24.0 {
+            from.x + 28.0 + (edge_index % 7) as f32 * 7.0
+        } else {
+            from.x + 45.0 + (edge_index % 7) as f32 * 7.0
+        };
+        let base = if edge.fallback {
+            Color::new(0.65, 0.68, 0.75, 1.0)
+        } else if edge.conditional {
+            Color::new(0.98, 0.66, 0.20, 1.0)
+        } else {
+            Color::new(0.42, 0.68, 0.95, 1.0)
+        };
+        let color = if related {
+            base
+        } else {
+            Color::new(base.r, base.g, base.b, 0.10)
+        };
+        let thickness = if related { 3.5 } else { 1.0 };
+        draw_line(from.x, from.y, route_x, from.y, thickness, color);
+        draw_line(route_x, from.y, route_x, to.y, thickness, color);
+        draw_line(route_x, to.y, to.x, to.y, thickness, color);
+        draw_triangle(
+            vec2(to.x, to.y),
+            vec2(to.x - 9.0, to.y - 5.0),
+            vec2(to.x - 9.0, to.y + 5.0),
+            color,
+        );
+        if related && let Some(label) = &edge.label {
+            let label = abbreviated(label, 52);
+            let label_x = (from.x + 5.0).min(canvas.right() - 430.0);
+            let label_y = from.y - 8.0 - (edge_index % 3) as f32 * 15.0;
+            draw_rectangle(
+                label_x - 3.0,
+                label_y - 14.0,
+                measure_text(&label, font, 14, 1.0).width + 6.0,
+                18.0,
+                Color::new(0.02, 0.03, 0.055, 0.92),
+            );
+            draw_text_ex(
+                &label,
+                label_x,
+                label_y,
+                TextParams {
+                    font,
+                    font_size: 14,
+                    color: base,
+                    ..Default::default()
+                },
+            );
+        }
+    }
+
+    let mut chosen = None;
+    for (index, (node, position)) in graph.nodes.iter().zip(&positions).enumerate() {
+        let rect = Rect::new(position.x, position.y, NODE_W, NODE_H);
+        if !rect.overlaps(&canvas) {
+            continue;
+        }
+        let hovered = canvas.contains(mouse) && rect.contains(mouse);
+        if hovered {
+            *selected = index;
+        }
+        let active = index == *selected;
+        draw_rectangle(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            if active {
+                Color::new(0.16, 0.38, 0.64, 0.98)
+            } else {
+                Color::new(0.075, 0.12, 0.20, 0.98)
+            },
+        );
+        draw_rectangle_lines(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            if active { 3.0 } else { 1.5 },
+            WHITE,
+        );
+        draw_text_ex(
+            &node.title,
+            rect.x + 10.0,
+            rect.y + 25.0,
+            TextParams {
+                font,
+                font_size: 18,
                 color: WHITE,
                 ..Default::default()
             },
         );
         draw_text_ex(
-            "シナリオを選択してください（↑↓ / Enter / マウス）",
-            72.0,
-            116.0,
+            &node.script,
+            rect.x + 10.0,
+            rect.y + 48.0,
             TextParams {
                 font,
-                font_size: 23,
+                font_size: 14,
                 color: LIGHTGRAY,
                 ..Default::default()
             },
         );
-        draw_text_ex(
-            "コンパイル済み ASB およびシステム Lua は使用しません",
-            72.0,
-            148.0,
-            TextParams {
-                font,
-                font_size: 19,
-                color: GRAY,
-                ..Default::default()
-            },
-        );
-
-        for (row, index) in (scroll..scripts.len().min(scroll + visible)).enumerate() {
-            let y = 178.0 + row as f32 * 38.0;
-            let rect = Rect::new(65.0, y, 840.0, 33.0);
-            let mouse = mouse_position();
-            let hovered = rect.contains(vec2(mouse.0, mouse.1));
-            if hovered {
-                selected = index;
-            }
-            if index == selected {
-                draw_rectangle(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    Color::new(0.18, 0.32, 0.55, 0.9),
-                );
-            }
-            draw_text_ex(
-                &scripts[index],
-                82.0,
-                y + 25.0,
-                TextParams {
-                    font,
-                    font_size: 22,
-                    color: if index == selected { WHITE } else { LIGHTGRAY },
-                    ..Default::default()
-                },
-            );
-            if hovered && is_mouse_button_pressed(MouseButton::Left) {
-                return Ok(scripts[index].clone());
-            }
+        if hovered && is_mouse_button_pressed(MouseButton::Left) {
+            chosen = Some(node.script.clone());
         }
-        draw_text_ex(
-            format!("{} / {}", selected + 1, scripts.len()),
-            930.0,
-            690.0,
-            TextParams {
-                font,
-                font_size: 20,
-                color: GRAY,
-                ..Default::default()
-            },
-        );
-        next_frame().await;
+    }
+    if (is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space)) && !graph.nodes.is_empty()
+    {
+        chosen = Some(graph.nodes[*selected].script.clone());
+    }
+    draw_rectangle_lines(
+        canvas.x,
+        canvas.y,
+        canvas.w,
+        canvas.h,
+        2.0,
+        Color::new(0.3, 0.4, 0.6, 1.0),
+    );
+    draw_text_ex(
+        "矢印: 移動 / Wheel: 縦移動 / 選択ノードの経路を強調 / 橙: 選択・条件 / 灰: その他",
+        32.0,
+        687.0,
+        TextParams {
+            font,
+            font_size: 17,
+            color: LIGHTGRAY,
+            ..Default::default()
+        },
+    );
+    chosen
+}
+
+fn abbreviated(text: &str, max_characters: usize) -> String {
+    let mut characters = text.chars();
+    let prefix = characters.by_ref().take(max_characters).collect::<String>();
+    if characters.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }

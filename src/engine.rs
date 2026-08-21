@@ -25,10 +25,11 @@ use self::{
         spawn_movie_decoder, staff_image_parts, staff_roll_duration, staff_roll_spec,
     },
     scene::{
-        animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, background_layer_from_command,
+        activate_image_tweens, animation_frame_at, apply_background_layer_to, apply_foreground_to,
+        apply_framed_foreground_to, attach_foreground_to_frame,
+        background_layer_from_command_with_skip, base_background_layer_from_command,
         draw_color_tone, evaluate_flag_condition, evaluate_flag_expression, flash_color,
-        foreground_changes_composition, framed_foreground_offset, layer_animation_offset,
+        framed_foreground_offset, image_layer_transform_at, layer_animation_offset,
         message_portrait_file, message_portrait_path, parse_hex_color, quake_offset,
         unsupported_warning, warning_is_new,
     },
@@ -58,7 +59,8 @@ use std::{
 
 const STAGE_W: f32 = 1280.0;
 const STAGE_H: f32 = 720.0;
-const IMAGE_TRANSITION_SECONDS: f64 = 0.5;
+const DEFAULT_TRANSITION_MILLISECONDS: f64 = 500.0;
+const DEFAULT_TRANSITION_VAGUE: f32 = 40.0;
 const MAX_PRELOAD_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +70,8 @@ struct SaveData {
     #[serde(default)]
     command: usize,
     background: Option<String>,
+    #[serde(default)]
+    base_background_layer: Option<ImageLayer>,
     #[serde(default)]
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<(i64, String, Option<String>)>,
@@ -81,6 +85,36 @@ struct SaveData {
     unlocked_scenes: HashSet<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+enum ImageTweenEasing {
+    Linear,
+    EaseInQuad,
+    EaseInOutQuad,
+    #[default]
+    EaseOutQuad,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
+struct ImageTweenChannel {
+    from: f32,
+    to: f32,
+    duration: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+struct ImageTween {
+    #[serde(default)]
+    x: Option<ImageTweenChannel>,
+    #[serde(default)]
+    y: Option<ImageTweenChannel>,
+    #[serde(default)]
+    zoom: Option<ImageTweenChannel>,
+    #[serde(default)]
+    started: Option<f64>,
+    #[serde(default)]
+    easing: ImageTweenEasing,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct ImageLayer {
     id: i64,
@@ -90,6 +124,16 @@ struct ImageLayer {
     y: f32,
     zoom: f32,
     alpha: f32,
+    #[serde(default)]
+    base_x: f32,
+    #[serde(default)]
+    base_y: f32,
+    #[serde(default)]
+    anchor_x: f32,
+    #[serde(default)]
+    anchor_y: f32,
+    #[serde(default)]
+    tween: ImageTween,
     #[serde(default)]
     level: f32,
     #[serde(default)]
@@ -163,18 +207,38 @@ struct FlashEffect {
     loops: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct SceneSnapshot {
     background: Option<String>,
+    base_background_layer: Option<ImageLayer>,
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<Layer>,
     framed_foregrounds: Vec<FramedForeground>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransitionKind {
+    CrossFade,
+    Rule { texture: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransitionInput {
+    Disabled,
+    Enabled,
+    SkipAtStart,
 }
 
 #[derive(Debug, Clone)]
 struct TransitionEffect {
     started: f64,
     source: SceneSnapshot,
+    kind: TransitionKind,
+    duration: f64,
+    vague: f32,
+    input: TransitionInput,
+    post_wait: f64,
+    blocking: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -195,22 +259,265 @@ struct Choice {
     number: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChoiceDestination {
+    Script { file: String, label: Option<String> },
+    Label(String),
+    Number(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChoiceResolution {
+    expression: Option<String>,
+    destination: ChoiceDestination,
+}
+
+fn resolve_choice(choice: &Choice) -> ChoiceResolution {
+    let destination = if let Some(file) = &choice.target_file {
+        ChoiceDestination::Script {
+            file: file.clone(),
+            label: choice.target_label.clone(),
+        }
+    } else if let Some(label) = &choice.target_label {
+        ChoiceDestination::Label(label.clone())
+    } else {
+        ChoiceDestination::Number(choice.number)
+    };
+    ChoiceResolution {
+        expression: choice.expression.clone(),
+        destination,
+    }
+}
+
+fn auto_choice_number(auto: Option<i64>, finish01: u8) -> Option<usize> {
+    (auto == Some(1) && finish01 < 2).then_some(usize::from(finish01) + 1)
+}
+
+fn choice_by_number(choices: &[Choice], number: usize) -> Option<Choice> {
+    choices
+        .iter()
+        .find(|choice| choice.number == number)
+        .cloned()
+}
+
+fn move_choice_focus(current: Option<usize>, choice_count: usize, direction: i32) -> Option<usize> {
+    if choice_count == 0 || direction == 0 {
+        return current.filter(|index| *index < choice_count);
+    }
+    Some(match current.filter(|index| *index < choice_count) {
+        Some(index) if direction < 0 => (index + choice_count - 1) % choice_count,
+        Some(index) => (index + 1) % choice_count,
+        None if direction < 0 => choice_count - 1,
+        None => 0,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum WaitState {
     None,
     Dialogue,
     Timed(f64),
+    Transition,
     Choice,
     End,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BgmGainTween {
+    from: f32,
+    to: f32,
+    started: f64,
+    duration: f64,
+    stop_when_complete: bool,
+}
+
+impl BgmGainTween {
+    fn value_at(self, now: f64) -> f32 {
+        if self.duration <= 0.0 {
+            return self.to;
+        }
+        let progress = ((now - self.started) / self.duration).clamp(0.0, 1.0) as f32;
+        self.from + (self.to - self.from) * progress
+    }
+
+    fn is_complete(self, now: f64) -> bool {
+        self.duration <= 0.0 || now >= self.started + self.duration
+    }
+}
+
+fn loop_voice_effective_gain(character: &str, voice_character: Option<&str>, gain: f32) -> f32 {
+    if voice_character == Some(character) {
+        0.0
+    } else {
+        gain
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AudioGainTween {
+    from: f32,
+    to: f32,
+    started: f64,
+    duration: f64,
+    stop_when_complete: bool,
+}
+
+impl AudioGainTween {
+    fn new(from: f32, to: f32, milliseconds: f64, now: f64, stop: bool) -> Self {
+        Self {
+            from,
+            to: to.clamp(0.0, 1.0),
+            started: now,
+            duration: milliseconds.max(0.0) / 1000.0,
+            stop_when_complete: stop,
+        }
+    }
+
+    fn value_at(self, now: f64) -> f32 {
+        if self.duration <= 0.0 {
+            return self.to;
+        }
+        let progress = ((now - self.started) / self.duration).clamp(0.0, 1.0) as f32;
+        self.from + (self.to - self.from) * progress
+    }
+
+    fn is_complete(self, now: f64) -> bool {
+        self.duration <= 0.0 || now >= self.started + self.duration
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EffectPlayback {
+    logical_file: String,
+    active_key: String,
+    gain: f32,
+    tween: Option<AudioGainTween>,
+    continued: bool,
+}
+
+impl EffectPlayback {
+    fn gain_at(&self, now: f64) -> f32 {
+        self.tween.map_or(self.gain, |tween| tween.value_at(now))
+    }
+
+    fn tween_gain(&mut self, target: f32, milliseconds: f64, now: f64, stop: bool) {
+        self.tween = Some(AudioGainTween::new(
+            self.gain_at(now),
+            target,
+            milliseconds,
+            now,
+            stop,
+        ));
+        self.gain = target.clamp(0.0, 1.0);
+    }
+
+    fn continue_same_target(&mut self, gain: f32, milliseconds: f64, now: f64) {
+        self.continued = true;
+        self.tween_gain(gain, milliseconds, now, false);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LoopVoicePlayback {
+    // Retained as logical Artemis state; macroquad cannot query the native
+    // playback's source or loop flag after play_sound starts it.
+    #[allow(dead_code)]
+    logical_file: String,
+    active_key: String,
+    character: String,
+    #[allow(dead_code)]
+    looped: bool,
+    gain: f32,
+    tween: Option<AudioGainTween>,
+    ducked: bool,
+}
+
+impl LoopVoicePlayback {
+    fn gain_at(&self, now: f64) -> f32 {
+        self.tween.map_or(self.gain, |tween| tween.value_at(now))
+    }
+
+    fn tween_effective_gain(&mut self, target: f32, milliseconds: f64, now: f64, stop: bool) {
+        self.tween = Some(AudioGainTween::new(
+            self.gain_at(now),
+            target,
+            milliseconds,
+            now,
+            stop,
+        ));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VoicePlayback {
+    active_key: String,
+    character: Option<String>,
+    gain: f32,
+    tween: Option<AudioGainTween>,
+    ends_at: Option<f64>,
+}
+
+impl VoicePlayback {
+    fn gain_at(&self, now: f64) -> f32 {
+        self.tween.map_or(self.gain, |tween| tween.value_at(now))
+    }
+
+    fn stop_faded(&mut self, milliseconds: f64, now: f64) {
+        self.tween = Some(AudioGainTween::new(
+            self.gain_at(now),
+            0.0,
+            milliseconds,
+            now,
+            true,
+        ));
+        self.ends_at = None;
+    }
+}
+
 #[derive(Debug, Clone)]
 struct BgmPlayback {
+    logical_track: String,
     active_key: String,
     continuation: Option<String>,
     continue_at: Option<f64>,
     loop_continuation: bool,
-    volume: f32,
+    gain: f32,
+    pan: f32,
+    tween: Option<BgmGainTween>,
+}
+
+impl BgmPlayback {
+    fn gain_at(&self, now: f64) -> f32 {
+        self.tween.map_or(self.gain, |tween| tween.value_at(now))
+    }
+
+    fn tween_gain(&mut self, target: f32, milliseconds: f64, now: f64, stop: bool) {
+        let from = self.gain_at(now);
+        let duration = (milliseconds.max(0.0)) / 1000.0;
+        self.gain = target.clamp(0.0, 1.0);
+        self.tween = Some(BgmGainTween {
+            from,
+            to: self.gain,
+            started: now,
+            duration,
+            stop_when_complete: stop,
+        });
+    }
+
+    fn update_same_track(&mut self, gain: f32, pan: Option<f32>, milliseconds: f64, now: f64) {
+        if let Some(pan) = pan {
+            self.pan = pan.clamp(-1.0, 1.0);
+        }
+        self.tween_gain(gain, milliseconds, now, false);
+    }
+
+    fn take_continuation_if_due(&mut self, now: f64) -> Option<String> {
+        if !self.continue_at.is_some_and(|at| now >= at) {
+            return None;
+        }
+        self.continue_at = None;
+        self.continuation.take()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -271,17 +578,23 @@ pub struct Engine {
     preload_total: usize,
     unsupported_warnings: HashSet<String>,
     background: Option<String>,
+    base_background_layer: Option<ImageLayer>,
     background_layers: Vec<ImageLayer>,
     foregrounds: Vec<Layer>,
     framed_foregrounds: Vec<FramedForeground>,
     frame_render_target: Option<RenderTarget>,
     frame_mask_material: Option<Material>,
+    transition_render_target: Option<RenderTarget>,
+    transition_mask_material: Option<Material>,
     portrait_candidates: HashMap<String, MessagePortrait>,
     active_portrait: Option<MessagePortrait>,
     layer_animations: Vec<LayerAnimation>,
     quake: Option<QuakeEffect>,
     flash: Option<FlashEffect>,
     transition: Option<TransitionEffect>,
+    // Native Artemis queues sync=0 image commands into its image buffer. This is
+    // the unpresented destination composition; the fields above remain the scene
+    // currently visible to the player until trans/extrans commits this snapshot.
     pending_scene_snapshot: Option<SceneSnapshot>,
     color_tone: Option<ColorTone>,
     flags: HashMap<String, f64>,
@@ -289,17 +602,20 @@ pub struct Engine {
     unlocked_scenes: HashSet<String>,
     dialogue: Option<Dialogue>,
     choices: Vec<Choice>,
+    focused_choice: Option<usize>,
+    choice_mouse_position: Option<Vec2>,
     pending_choices: Vec<Choice>,
     wait: WaitState,
     bgm: Option<BgmPlayback>,
-    voice: Option<String>,
-    loop_voices: HashMap<String, String>,
-    effects: HashMap<i64, String>,
+    fading_bgms: Vec<BgmPlayback>,
+    voice_duck_restore_gain: Option<f32>,
+    voice: Option<VoicePlayback>,
+    loop_voices: HashMap<String, LoopVoicePlayback>,
+    effects: HashMap<i64, EffectPlayback>,
     auto: bool,
     skip: bool,
     auto_started: f64,
     message_started: f64,
-    voice_ends_at: Option<f64>,
     message_visible: bool,
     settings: Settings,
     settings_ui: Option<SettingsUi>,
@@ -332,11 +648,14 @@ impl Engine {
             preload_total: 0,
             unsupported_warnings: HashSet::new(),
             background: None,
+            base_background_layer: None,
             background_layers: Vec::new(),
             foregrounds: Vec::new(),
             framed_foregrounds: Vec::new(),
             frame_render_target: None,
             frame_mask_material: None,
+            transition_render_target: None,
+            transition_mask_material: None,
             portrait_candidates: HashMap::new(),
             active_portrait: None,
             layer_animations: Vec::new(),
@@ -350,9 +669,13 @@ impl Engine {
             unlocked_scenes: HashSet::new(),
             dialogue: None,
             choices: Vec::new(),
+            focused_choice: None,
+            choice_mouse_position: None,
             pending_choices: Vec::new(),
             wait: WaitState::None,
             bgm: None,
+            fading_bgms: Vec::new(),
+            voice_duck_restore_gain: None,
             voice: None,
             loop_voices: HashMap::new(),
             effects: HashMap::new(),
@@ -360,7 +683,6 @@ impl Engine {
             skip: false,
             auto_started: get_time(),
             message_started: get_time(),
-            voice_ends_at: None,
             message_visible: true,
             settings,
             settings_ui: None,
@@ -374,6 +696,7 @@ impl Engine {
             let viewport = viewport();
             self.handle_hotkeys().await?;
             self.update_bgm();
+            self.update_audio_playbacks();
             if self.should_advance() {
                 self.advance().await?;
             }
