@@ -14,6 +14,7 @@ pub struct AssetSource(Rc<AssetSourceInner>);
 struct AssetSourceInner {
     kind: AssetSourceKind,
     save_path: PathBuf,
+    external_root: PathBuf,
 }
 
 enum AssetSourceKind {
@@ -48,10 +49,20 @@ impl AssetReadJob {
 
 impl AssetSource {
     pub fn open(path: &Path) -> Result<Self> {
+        let external_root = if path.is_dir() {
+            path.to_path_buf()
+        } else {
+            effective_parent(path).to_path_buf()
+        };
+        Self::open_with_external_root(path, external_root)
+    }
+
+    pub fn open_with_external_root(path: &Path, external_root: PathBuf) -> Result<Self> {
         if path.is_dir() {
             return Ok(Self(Rc::new(AssetSourceInner {
                 kind: AssetSourceKind::Directory(path.to_path_buf()),
-                save_path: path.join("rust_savedata.json"),
+                save_path: external_root.join("rust_savedata.json"),
+                external_root,
             })));
         }
 
@@ -77,11 +88,10 @@ impl AssetSource {
             archives.push(RefCell::new(archive));
         }
 
-        let parent = effective_parent(&base);
-
         Ok(Self(Rc::new(AssetSourceInner {
             kind: AssetSourceKind::Archives { archives, entries },
-            save_path: parent.join("rust_savedata.json"),
+            save_path: external_root.join("rust_savedata.json"),
+            external_root,
         })))
     }
 
@@ -166,9 +176,9 @@ impl AssetSource {
         &self.0.save_path
     }
 
-    /// Resolves a loose asset beside the active directory or PFS archive set.
+    /// Resolves a loose asset in the active game's external resource directory.
     pub fn external_path(&self, path: &str) -> PathBuf {
-        effective_parent(&self.0.save_path).join(native_path(path))
+        self.0.external_root.join(native_path(path))
     }
 
     pub fn description(&self) -> String {
@@ -201,7 +211,10 @@ fn native_path(path: &str) -> PathBuf {
 mod tests {
     use super::{AssetSource, effective_parent, normalize_str};
     use artemis_ast_runtime::pfs::{self, ArchiveBuilder};
-    use std::{fs, path::Path};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     #[test]
     fn accepts_base_and_numbered_patch_paths() {
@@ -262,6 +275,29 @@ mod tests {
             "patch-10"
         );
 
+        fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn uses_explicit_external_root_for_loose_files_and_saves() {
+        let directory = std::env::temp_dir().join(format!(
+            "artemis-external-root-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let assets_root = directory.join("dev/unpacked_assets_sample");
+        let external_root = directory.join("gamepfs/sample");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&assets_root).unwrap();
+        fs::create_dir_all(&external_root).unwrap();
+
+        let assets =
+            AssetSource::open_with_external_root(&assets_root, external_root.clone()).unwrap();
+
+        assert_eq!(assets.save_path(), external_root.join("rust_savedata.json"));
+        assert_eq!(
+            assets.external_path("movie/mb/opening.mp4"),
+            external_root.join(PathBuf::from("movie/mb/opening.mp4"))
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 }

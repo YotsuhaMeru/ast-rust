@@ -2,6 +2,7 @@ mod assets;
 mod ast;
 mod engine;
 mod flowchart;
+mod gameselect;
 mod parser;
 
 use anyhow::{Context, Result};
@@ -9,6 +10,7 @@ use artemis_ast_runtime::pfs;
 use assets::AssetSource;
 use engine::{Engine, discover_scripts};
 use flowchart::FlowGraph;
+use gameselect::{GameSource, discover_games};
 use macroquad::prelude::*;
 use std::{
     collections::HashMap,
@@ -57,9 +59,29 @@ async fn run() -> Result<()> {
         let path = Path::new(argument);
         path.is_dir() || pfs::is_archive_path(path)
     });
-    let source_path = explicit_source.map_or_else(default_asset_source, PathBuf::from);
-    let assets = AssetSource::open(&source_path)
-        .with_context(|| format!("failed to load asset source {}", source_path.display()))?;
+    let (assets, explicit_script) = if let Some(source) = explicit_source {
+        let source_path = PathBuf::from(source);
+        let assets = AssetSource::open(&source_path)
+            .with_context(|| format!("failed to load asset source {}", source_path.display()))?;
+        (assets, arguments.get(1).cloned())
+    } else {
+        let games = discover_games(Path::new("."))?;
+        anyhow::ensure!(
+            !games.is_empty(),
+            "no games found under gamepfs; expected gamepfs/<game>/root.pfs or dev/unpacked_assets_<game>"
+        );
+        let game = game_selector(&games).await?;
+        let assets =
+            AssetSource::open_with_external_root(&game.asset_path, game.external_root.clone())
+                .with_context(|| {
+                    format!(
+                        "failed to load game {} from {}",
+                        game.name,
+                        game.asset_path.display()
+                    )
+                })?;
+        (assets, arguments.first().cloned())
+    };
     anyhow::ensure!(
         assets.contains("script/gamestart.ast") || !assets.list_scripts()?.is_empty(),
         "asset source contains no AST scripts: {}",
@@ -73,11 +95,6 @@ async fn run() -> Result<()> {
 
     let scripts = discover_scripts(&assets).context("failed to list AST scripts")?;
     let flowchart = FlowGraph::load(&assets, &scripts).context("failed to build flowchart")?;
-    let explicit_script = if explicit_source.is_some() {
-        arguments.get(1).cloned()
-    } else {
-        arguments.first().cloned()
-    };
     let script = match explicit_script {
         Some(script) => script,
         None => launcher(&scripts, &flowchart, font.as_ref()).await?,
@@ -85,12 +102,92 @@ async fn run() -> Result<()> {
     Engine::load(assets, &script)?.run(font.as_ref()).await
 }
 
-fn default_asset_source() -> PathBuf {
-    let archive = PathBuf::from("root.pfs");
-    if archive.is_file() {
-        archive
-    } else {
-        PathBuf::from("unpacked_assets")
+async fn game_selector(games: &[GameSource]) -> Result<GameSource> {
+    let mut selected = 0usize;
+    let mut scroll = 0usize;
+    let visible = 10usize;
+
+    loop {
+        if is_key_pressed(KeyCode::Up) {
+            selected = selected.saturating_sub(1);
+        }
+        if is_key_pressed(KeyCode::Down) {
+            selected = (selected + 1).min(games.len() - 1);
+        }
+        if is_key_pressed(KeyCode::PageUp) {
+            selected = selected.saturating_sub(visible);
+        }
+        if is_key_pressed(KeyCode::PageDown) {
+            selected = (selected + visible).min(games.len() - 1);
+        }
+        if selected < scroll {
+            scroll = selected;
+        }
+        if selected >= scroll + visible {
+            scroll = selected + 1 - visible;
+        }
+        if is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space) {
+            return Ok(complete_game_selection(games[selected].clone()).await);
+        }
+        if is_key_pressed(KeyCode::Escape) {
+            anyhow::bail!("game selection closed");
+        }
+
+        clear_background(Color::new(0.025, 0.035, 0.065, 1.0));
+        draw_text("Artemis AST - Game Select", 65.0, 82.0, 38.0, WHITE);
+        draw_text("Select the game to launch", 67.0, 125.0, 23.0, LIGHTGRAY);
+        let mouse = vec2(mouse_position().0, mouse_position().1);
+        for (row, index) in (scroll..games.len().min(scroll + visible)).enumerate() {
+            let y = 165.0 + row as f32 * 48.0;
+            let rect = Rect::new(65.0, y, 850.0, 40.0);
+            let hovered = rect.contains(mouse);
+            if hovered {
+                selected = index;
+            }
+            draw_rectangle(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                if index == selected {
+                    Color::new(0.18, 0.40, 0.68, 1.0)
+                } else {
+                    Color::new(0.08, 0.12, 0.20, 1.0)
+                },
+            );
+            draw_rectangle_lines(rect.x, rect.y, rect.w, rect.h, 1.5, LIGHTGRAY);
+            draw_text(&games[index].name, rect.x + 18.0, y + 28.0, 25.0, WHITE);
+            if hovered && is_mouse_button_pressed(MouseButton::Left) {
+                return Ok(complete_game_selection(games[index].clone()).await);
+            }
+        }
+        draw_text(
+            format!("{} / {}", selected + 1, games.len()),
+            940.0,
+            650.0,
+            22.0,
+            GRAY,
+        );
+        draw_text(
+            "Up/Down: Select   Enter/Space/Click: Confirm   Escape: Exit",
+            65.0,
+            690.0,
+            20.0,
+            GRAY,
+        );
+        next_frame().await;
+    }
+}
+
+async fn complete_game_selection(game: GameSource) -> GameSource {
+    loop {
+        next_frame().await;
+        if !is_key_down(KeyCode::Enter)
+            && !is_key_down(KeyCode::Space)
+            && !is_mouse_button_down(MouseButton::Left)
+        {
+            return game;
+        }
     }
 }
 

@@ -1,4 +1,6 @@
 unpacked_assets*/
+game*/
+dev*/
 target/
 *.exe
 *.log

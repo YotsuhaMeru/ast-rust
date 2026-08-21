@@ -1073,14 +1073,23 @@ fn collects_images_and_runtime_audio_from_current_script() {
 }
 
 #[test]
-fn resolves_opening_movie_alias_from_loose_movie_directory() {
-    let root = std::path::Path::new(".");
-    let assets = AssetSource::open(root).unwrap();
-    let movie = resolve_movie_path(&assets, "op").unwrap();
-    assert_eq!(
-        movie.strip_prefix(root).unwrap(),
-        std::path::Path::new("movie/mb/omt2rs7.mp4")
-    );
+fn resolves_opening_movie_alias_from_selected_games_movie_directory() {
+    let root = std::env::temp_dir().join(format!(
+        "artemis-movie-path-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let assets_root = root.join("dev/unpacked_assets_sample");
+    let game_root = root.join("gamepfs/sample");
+    let movie_path = game_root.join("movie/mb/omt2rs7.mp4");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&assets_root).unwrap();
+    std::fs::create_dir_all(movie_path.parent().unwrap()).unwrap();
+    std::fs::write(&movie_path, []).unwrap();
+    let assets = AssetSource::open_with_external_root(&assets_root, game_root).unwrap();
+
+    assert_eq!(resolve_movie_path(&assets, "op").unwrap(), movie_path);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
