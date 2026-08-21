@@ -1,10 +1,6 @@
-#[cfg(test)]
-use crate::parser::parse_file;
 use crate::parser::{Table, Value, parse_document};
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
-#[cfg(test)]
-use std::path::Path;
 
 #[derive(Debug, Clone, Default)]
 pub struct Script {
@@ -57,13 +53,6 @@ pub struct Position {
 }
 
 impl Script {
-    #[cfg(test)]
-    pub fn load(path: &Path) -> Result<Self> {
-        let root = parse_file(path)?;
-        Self::from_table(&root)
-            .with_context(|| format!("invalid script structure in {}", path.display()))
-    }
-
     pub fn load_source(source: &str, name: &str) -> Result<Self> {
         let root = parse_document(source).with_context(|| format!("failed to parse {name}"))?;
         Self::from_table(&root).with_context(|| format!("invalid script structure in {name}"))
@@ -352,7 +341,9 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::parse_document;
+    use crate::{assets::AssetSource, parser::parse_document};
+    use artemis_ast_runtime::pfs::{self, Archive};
+    use std::{collections::HashSet, path::Path};
 
     #[test]
     fn converts_blocks_and_dialogue() {
@@ -427,11 +418,14 @@ mod tests {
 
     #[test]
     fn extracts_choice_captions_from_supplied_common_route() {
-        let path = Path::new("original_unpackedgame_files/script/共通-29.ast");
-        if !path.is_file() {
+        let archive = Path::new("root.pfs");
+        if !archive.is_file() {
             return;
         }
-        let script = Script::load(path).unwrap();
+        let assets = AssetSource::open(archive).unwrap();
+        let path = "script/共通-29.ast";
+        let source = assets.read_string(path).unwrap();
+        let script = Script::load_source(&source, path).unwrap();
 
         assert_eq!(
             script.choices_for_key(Some("lang_00128")),
@@ -441,18 +435,29 @@ mod tests {
 
     #[test]
     fn parses_all_supplied_scripts() {
-        let directory = Path::new("original_unpackedgame_files/script");
-        if !directory.is_dir() {
+        let archive = Path::new("root.pfs");
+        if !archive.is_file() {
             return;
         }
-        let mut count = 0;
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|value| value.to_str()) == Some("ast") {
-                Script::load(&path).unwrap_or_else(|error| panic!("{}: {error:#}", path.display()));
-                count += 1;
+        let assets = AssetSource::open(archive).unwrap();
+        let mut scripts = HashSet::new();
+        for archive_path in pfs::discover_archive_set(archive).unwrap() {
+            let archive = Archive::open(archive_path).unwrap();
+            for entry in archive.entries() {
+                let path = entry.path().replace('\\', "/");
+                let lower = path.to_ascii_lowercase();
+                if lower.starts_with("script/")
+                    && lower.ends_with(".ast")
+                    && !path["script/".len()..].contains('/')
+                {
+                    scripts.insert(path);
+                }
             }
         }
-        assert!(count >= 200, "expected the supplied AST corpus");
+        for path in &scripts {
+            let source = assets.read_string(path).unwrap();
+            Script::load_source(&source, path).unwrap_or_else(|error| panic!("{path}: {error:#}"));
+        }
+        assert!(scripts.len() >= 200, "expected the supplied AST corpus");
     }
 }

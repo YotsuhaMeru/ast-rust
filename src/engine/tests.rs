@@ -346,8 +346,8 @@ fn synchronous_image_composition_is_installed_immediately() {
 
 #[test]
 fn transition_rules_are_collected_from_the_artemis_rule_directory() {
-    let root = std::path::Path::new("unpacked_assets");
-    if !root.is_dir() {
+    let root = std::path::Path::new("root.pfs");
+    if !root.is_file() {
         return;
     }
     let assets = AssetSource::open(root).unwrap();
@@ -1038,8 +1038,8 @@ fn deduplicates_warnings_per_script_and_feature() {
 
 #[test]
 fn collects_images_and_runtime_audio_from_current_script() {
-    let root = std::path::Path::new("unpacked_assets");
-    if !root.is_dir() {
+    let root = std::path::Path::new("root.pfs");
+    if !root.is_file() {
         return;
     }
     let assets = AssetSource::open(root).unwrap();
@@ -1085,8 +1085,8 @@ fn resolves_opening_movie_alias_from_loose_movie_directory() {
 
 #[test]
 fn reads_staff_roll_timing_from_sli_labels() {
-    let root = std::path::Path::new("unpacked_assets");
-    if root.is_dir() {
+    let root = std::path::Path::new("root.pfs");
+    if root.is_file() {
         let assets = AssetSource::open(root).unwrap();
         let duration = staff_roll_duration(&assets, "bgm_hiy").unwrap();
         assert!(duration > 240.0 && duration < 250.0);

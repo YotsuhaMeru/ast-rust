@@ -1,7 +1,5 @@
 use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
-#[cfg(test)]
-use std::{fs, path::Path};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -49,13 +47,6 @@ impl Table {
             _ => None,
         }
     }
-}
-
-#[cfg(test)]
-pub fn parse_file(path: &Path) -> Result<Table> {
-    let source = fs::read_to_string(path)
-        .with_context(|| format!("failed to read AST file {}", path.display()))?;
-    parse_document(&source).with_context(|| format!("failed to parse {}", path.display()))
 }
 
 pub fn parse_document(source: &str) -> Result<Table> {

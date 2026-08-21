@@ -1,4 +1,4 @@
-unpacked_assets/
+unpacked_assets*/
 target/
 *.exe
 *.log
