@@ -275,16 +275,37 @@ impl Engine {
                 &layer.file,
                 &body_key,
             );
-            let animation_offset = self
+            let animation = self
                 .layer_animations
                 .iter()
-                .find(|animation| animation.id == layer.id)
+                .find(|animation| animation.id == layer.id);
+            let animation_offset = animation
                 .map(|animation| layer_animation_offset(animation, now))
                 .unwrap_or(Vec2::ZERO);
+            let animation_zoom = animation
+                .map(|animation| layer_animation_zoom(animation, now))
+                .unwrap_or(1.0);
             let group_position = body_position + vec2(layer.x, layer.y) + animation_offset;
-            if let Some(texture) = self.texture(&body_key).await {
-                draw_texture(&texture, group_position.x, group_position.y, tint);
-            }
+            let Some(body_texture) = self.texture(&body_key).await else {
+                continue;
+            };
+            // Artemis applies `fgact` to the foreground's containing layer, so body
+            // and face must share one pivot. Centering the body gives the native
+            // pop effect while keeping independently positioned face parts aligned.
+            let pivot = group_position + vec2(body_texture.width(), body_texture.height()) * 0.5;
+            let scaled_position = pivot + (group_position - pivot) * animation_zoom;
+            draw_texture_ex(
+                &body_texture,
+                scaled_position.x,
+                scaled_position.y,
+                tint,
+                DrawTextureParams {
+                    dest_size: Some(
+                        vec2(body_texture.width(), body_texture.height()) * animation_zoom,
+                    ),
+                    ..Default::default()
+                },
+            );
             if let Some(face) = &layer.face
                 && let Some(face_key) = self.resolve_image(face, &layer.path)
             {
@@ -295,9 +316,21 @@ impl Engine {
                     &face_key,
                 );
                 let relative_position = face_position - body_position;
-                let position = group_position + relative_position;
+                let position =
+                    pivot + (group_position + relative_position - pivot) * animation_zoom;
                 if let Some(texture) = self.texture(&face_key).await {
-                    draw_texture(&texture, position.x, position.y, tint);
+                    draw_texture_ex(
+                        &texture,
+                        position.x,
+                        position.y,
+                        tint,
+                        DrawTextureParams {
+                            dest_size: Some(
+                                vec2(texture.width(), texture.height()) * animation_zoom,
+                            ),
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }

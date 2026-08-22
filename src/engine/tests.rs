@@ -31,8 +31,8 @@ use super::{
         attach_image_composite, background_layer_from_command, base_background_layer_from_command,
         evaluate_flag_condition, evaluate_flag_expression, foreground_changes_composition,
         framed_foreground_from_command, framed_foreground_offset, image_layer_transform_at,
-        layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
-        unsupported_warning, warning_is_new,
+        layer_animation_offset, layer_animation_zoom, message_portrait_file, message_portrait_path,
+        parse_hex_color, unsupported_warning, warning_is_new,
     },
 };
 use crate::{
@@ -1410,7 +1410,12 @@ fn describes_unsupported_foreground_animation() {
 fn foreground_animation_timings_match_native_tween_sequences() {
     assert_eq!(foreground_animation_defaults("おじぎ"), Some((600.0, 20.0)));
     assert_eq!(foreground_animation_defaults("あくび"), Some((800.0, 12.0)));
+    assert_eq!(
+        foreground_animation_defaults("ドッキリ"),
+        Some((80.0, 110.0))
+    );
     assert_eq!(foreground_animation_duration("びっくり", 120.0), 240.0);
+    assert_eq!(foreground_animation_duration("ドッキリ", 100.0), 200.0);
     assert_eq!(foreground_animation_duration("あくび", 800.0), 3_200.0);
     assert_eq!(foreground_animation_duration("おじぎ", 600.0), 1_500.0);
     assert_eq!(foreground_animation_duration("うなづく", 120.0), 240.0);
@@ -1443,6 +1448,12 @@ fn foreground_animation_offsets_follow_native_keyframes() {
     assert_eq!(layer_animation_offset(&surprise, 10.0).y, 0.0);
     assert_eq!(layer_animation_offset(&surprise, 10.12).y, -15.0);
     assert_eq!(layer_animation_offset(&surprise, 10.24).y, 0.0);
+
+    let startled = animation("ドッキリ", 0.2, 110.0);
+    assert_eq!(layer_animation_offset(&startled, 10.1), vec2(0.0, 0.0));
+    assert_eq!(layer_animation_zoom(&startled, 10.0), 1.0);
+    assert!((layer_animation_zoom(&startled, 10.1) - 1.1).abs() < f32::EPSILON);
+    assert_eq!(layer_animation_zoom(&startled, 10.2), 1.0);
 
     let yawn = animation("あくび", 3.2, 12.0);
     assert_eq!(layer_animation_offset(&yawn, 10.8).y, -12.0);

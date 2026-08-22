@@ -1609,6 +1609,9 @@ pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> 
     match action {
         "びっくり" => Some((120.0, 15.0)),
         "ジャンプ" => Some((300.0, 20.0)),
+        // Native `image_act` animates layer zoom from 100% to this percentage
+        // and back. `size` is therefore a percentage for this action only.
+        "ドッキリ" => Some((80.0, 110.0)),
         "あくび" => Some((800.0, 12.0)),
         "おじぎ" => Some((600.0, 20.0)),
         "うなづく" => Some((120.0, 10.0)),
@@ -1658,7 +1661,7 @@ fn refresh_active_message_portrait(
 
 pub(super) fn foreground_animation_duration(action: &str, segment_time: f64) -> f64 {
     let multiplier = match action {
-        "びっくり" | "ジャンプ" | "ud" => 2.0,
+        "びっくり" | "ジャンプ" | "ドッキリ" | "ud" => 2.0,
         "あくび" => 4.0,
         "おじぎ" => 2.5,
         "うなづく" => 2.0,

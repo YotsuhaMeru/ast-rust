@@ -554,6 +554,14 @@ pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Ve
     }
 }
 
+pub(super) fn layer_animation_zoom(animation: &LayerAnimation, now: f64) -> f32 {
+    if animation.action != "ドッキリ" {
+        return 1.0;
+    }
+    let progress = ((now - animation.started) / animation.duration).clamp(0.0, 1.0) as f32;
+    sample_keyframes(progress, &[1.0, animation.size / 100.0, 1.0])
+}
+
 fn sample_keyframes(progress: f32, values: &[f32]) -> f32 {
     let step = 1.0 / (values.len() - 1) as f32;
     let timed = values
