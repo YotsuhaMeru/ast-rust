@@ -170,8 +170,12 @@ impl Engine {
             if result.generation != self.preload_generation {
                 continue;
             }
-            let Ok(asset) = result.asset else {
-                continue;
+            let asset = match result.asset {
+                Ok(asset) => asset,
+                Err(error) => {
+                    eprintln!("[load error] asset preload: {error:#}");
+                    continue;
+                }
             };
             match asset {
                 PreparedAsset::Image {
@@ -197,8 +201,9 @@ impl Engine {
             let key = match &item {
                 PreloadItem::Image(key) | PreloadItem::Sound(key) => key,
             };
-            let Ok(job) = self.assets.read_job(key) else {
-                continue;
+            let job = match self.assets.read_job(key) {
+                Ok(job) => job,
+                Err(_) => continue,
             };
             let sender = self.preload_sender.clone();
             let generation = self.preload_generation;
@@ -242,8 +247,9 @@ impl Engine {
         if self.textures.contains_key(key) {
             return;
         }
-        let Ok(bytes) = self.assets.read(key) else {
-            return;
+        let bytes = match self.assets.read(key) {
+            Ok(bytes) => bytes,
+            Err(_) => return,
         };
         self.insert_texture(key.to_owned(), &bytes);
     }
@@ -285,11 +291,10 @@ impl Engine {
 
     pub(super) fn image_position(&mut self, key: &str) -> Vec2 {
         if !self.image_positions.contains_key(key) {
-            let position = self
-                .assets
-                .read(key)
-                .ok()
-                .and_then(|bytes| png_position(&bytes));
+            let position = match self.assets.read(key) {
+                Ok(bytes) => png_position(&bytes),
+                Err(_) => None,
+            };
             self.image_positions.insert(key.to_owned(), position);
         }
         self.image_positions

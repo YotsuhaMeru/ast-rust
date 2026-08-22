@@ -33,6 +33,7 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     if let Err(error) = run().await {
+        eprintln!("[load error] runtime initialization: {error:#}");
         show_runtime_error(&error, None).await;
     }
 }
@@ -120,10 +121,16 @@ async fn run() -> Result<()> {
     );
 
     let font_path = assets.config().font_path.clone();
-    let font = assets
-        .read(&font_path)
-        .ok()
-        .and_then(|bytes| load_ttf_font_from_bytes(&bytes).ok());
+    let font = match assets.read(&font_path) {
+        Ok(bytes) => match load_ttf_font_from_bytes(&bytes) {
+            Ok(font) => Some(font),
+            Err(error) => {
+                eprintln!("[load error] failed to decode font {font_path}: {error}");
+                None
+            }
+        },
+        Err(_) => None,
+    };
 
     let scripts = discover_scripts(&assets).context("failed to list AST scripts")?;
     let flowchart = FlowGraph::load(&assets, &scripts).context("failed to build flowchart")?;
@@ -136,6 +143,7 @@ async fn run() -> Result<()> {
         Err(error) => Err(error),
     };
     if let Err(error) = engine_result {
+        eprintln!("[load error] engine runtime: {error:#}");
         show_runtime_error(&error, font.as_ref()).await;
     }
     Ok(())

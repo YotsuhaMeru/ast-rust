@@ -52,20 +52,30 @@ impl Table {
 pub fn parse_document(source: &str) -> Result<Table> {
     let mut parser = Parser::new(source.trim_start_matches('\u{feff}'));
     parser.skip_trivia();
-    if parser.peek_identifier().is_some() {
-        let checkpoint = parser.position;
-        let _name = parser.parse_identifier()?;
-        parser.skip_trivia();
-        if parser.consume('=') {
-            parser.skip_trivia();
-        } else {
-            parser.position = checkpoint;
-        }
+
+    if parser.peek_char() == Some('{') {
+        return match parser.parse_value()? {
+            Value::Table(table) => Ok(table),
+            _ => unreachable!("a value beginning with '{{' must be a table"),
+        };
     }
-    let value = parser.parse_value()?;
-    match value {
-        Value::Table(table) => Ok(table),
-        _ => bail!("document root must be a table"),
+
+    loop {
+        parser.skip_trivia();
+        if parser.peek_char().is_none() {
+            bail!("document does not contain an ast table");
+        }
+        let name = parser.parse_identifier()?;
+        parser.skip_trivia();
+        parser.expect('=')?;
+        parser.skip_trivia();
+        let value = parser.parse_value()?;
+        match (name.as_str(), value) {
+            ("ast", Value::Table(table)) => return Ok(table),
+            ("ast", _) => bail!("document ast value must be a table"),
+            (_, Value::Table(table)) => return Ok(table),
+            _ => {}
+        }
     }
 }
 
@@ -107,6 +117,9 @@ impl<'a> Parser<'a> {
         self.skip_trivia();
         match self.peek_char() {
             Some('{') => self.parse_table().map(Value::Table),
+            Some('[') if self.long_string_equals_count().is_some() => {
+                self.parse_long_string().map(Value::String)
+            }
             Some('"' | '\'') => self.parse_string().map(Value::String),
             Some('-' | '0'..='9') => self.parse_number().map(Value::Number),
             Some(_) if self.peek_identifier().is_some() => {
@@ -135,7 +148,8 @@ impl<'a> Parser<'a> {
                 return Ok(table);
             }
 
-            if self.consume('[') {
+            if self.peek_char() == Some('[') && self.long_string_equals_count().is_none() {
+                self.consume('[');
                 self.skip_trivia();
                 let key = self.parse_value()?;
                 self.skip_trivia();
@@ -175,6 +189,31 @@ impl<'a> Parser<'a> {
                 bail!("expected ',' or '}}' at byte {}", self.position);
             }
         }
+    }
+
+    fn parse_long_string(&mut self) -> Result<String> {
+        let equals_count = self
+            .long_string_equals_count()
+            .context("expected long string opening delimiter")?;
+        self.position += equals_count + 2;
+        let content_start = self.position;
+        let closing = format!("]{}]", "=".repeat(equals_count));
+        let Some(relative_end) = self.source[content_start..].find(&closing) else {
+            bail!("unterminated long string at byte {content_start}");
+        };
+        let content_end = content_start + relative_end;
+        self.position = content_end + closing.len();
+        Ok(self.source[content_start..content_end].to_owned())
+    }
+
+    fn long_string_equals_count(&self) -> Option<usize> {
+        let rest = self.source.get(self.position..)?;
+        let bytes = rest.as_bytes();
+        if bytes.first() != Some(&b'[') {
+            return None;
+        }
+        let equals_count = bytes[1..].iter().take_while(|&&byte| byte == b'=').count();
+        (bytes.get(equals_count + 1) == Some(&b'[')).then_some(equals_count)
     }
 
     fn parse_string(&mut self) -> Result<String> {
@@ -299,6 +338,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parses_ast_table_after_version_assignment() {
+        let source = r#"astver = 2.0 ast = {block_00000={{"text"}}}"#;
+        let root = parse_document(source).unwrap();
+
+        assert!(root.table("block_00000").is_some());
+    }
+
+    #[test]
     fn parses_named_table_after_an_earlier_assignment() {
         let source = r#"init={game_title="Raspberry"} csv={sysse={brand={id=1,"voice"}}}"#;
         let csv = parse_named_table(source, "csv").unwrap().unwrap();
@@ -310,6 +357,18 @@ mod tests {
             Some(&Value::String("voice".to_owned()))
         );
         assert!(parse_named_table(source, "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_lua_long_strings_without_confusing_them_for_table_keys() {
+        let root = parse_document(
+            r#"lang={system={indent_en=[[''""]],escaped=[=[text with ]] inside]=]}}"#,
+        )
+        .unwrap();
+        let system = root.table("system").unwrap();
+
+        assert_eq!(system.string("indent_en"), Some("''\"\""));
+        assert_eq!(system.string("escaped"), Some("text with ]] inside"));
     }
 
     #[test]

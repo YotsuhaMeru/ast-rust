@@ -120,11 +120,6 @@ impl Engine {
             return;
         }
         let stage = self.stage_size();
-        let target = self
-            .frame_render_target
-            .get_or_insert_with(|| render_target(stage.x as u32, stage.y as u32))
-            .clone();
-        target.texture.set_filter(FilterMode::Linear);
         if self.frame_mask_material.is_none() {
             let pipeline_params = PipelineParams {
                 color_blend: Some(BlendState::new(
@@ -152,7 +147,24 @@ impl Engine {
         };
 
         for frame in frames {
-            let mut target_camera = stage_camera(stage.x, stage.y);
+            let Some(mask_key) = self.resolve_image(&frame.frame, ":mask/") else {
+                continue;
+            };
+            let Some(mask) = self.texture(&mask_key).await else {
+                continue;
+            };
+            let frame_size = vec2(mask.width(), mask.height());
+            let needs_target = self.frame_render_target.as_ref().is_none_or(|target| {
+                target.texture.width() != frame_size.x || target.texture.height() != frame_size.y
+            });
+            if needs_target {
+                self.frame_render_target =
+                    Some(render_target(frame_size.x as u32, frame_size.y as u32));
+            }
+            let target = self.frame_render_target.as_ref().unwrap().clone();
+            target.texture.set_filter(FilterMode::Linear);
+
+            let mut target_camera = stage_camera(frame_size.x, frame_size.y);
             target_camera.render_target = Some(target.clone());
             set_camera(&target_camera);
             clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
@@ -200,23 +212,20 @@ impl Engine {
             }
 
             set_camera(&stage_camera(stage.x, stage.y));
-            let Some(mask_key) = self.resolve_image(&frame.frame, ":mask/") else {
-                continue;
-            };
-            let Some(mask) = self.texture(&mask_key).await else {
-                continue;
-            };
             material.set_texture("FrameMask", mask);
             gl_use_material(&material);
             let offset = framed_foreground_offset(frame, now);
+            // `stage_camera` already renders the off-screen scene in Artemis' top-left
+            // coordinate system. Flipping it again here inverted only the character and
+            // background inside an otherwise upright fgf frame (notably seleob's
+            // `float_char`), while the frame border drawn below remained correct.
             draw_texture_ex(
                 &target.texture,
                 offset.x,
                 offset.y,
                 Color::new(1.0, 1.0, 1.0, alpha),
                 DrawTextureParams {
-                    dest_size: Some(stage),
-                    flip_y: true,
+                    dest_size: Some(frame_size),
                     ..Default::default()
                 },
             );

@@ -390,11 +390,13 @@ impl Engine {
                     self.warn_unsupported(&command);
                 }
             }
-            "sceneend" => {
-                if let Some(scene) = command.string("file").or_else(|| command.string("0")) {
+            "scene" | "sceneend" => match scene_unlock_name(&command) {
+                Ok(Some(scene)) => {
                     self.unlocked_scenes.insert(scene.to_owned());
                 }
-            }
+                Ok(None) => {}
+                Err(()) => self.warn_unsupported(&command),
+            },
             // The native command opens optional post-route UI. This runtime does not
             // implement that system UI, but must honor its condition and continue.
             "exdlg" => {
@@ -527,6 +529,17 @@ impl Engine {
                     self.play_voice(file, command.string("ch")).await;
                 }
             }
+            "sysvo" => match system_voice_action(&command, self.skip) {
+                SystemVoiceAction::Stop { milliseconds } => {
+                    self.stop_voice_faded(milliseconds);
+                }
+                SystemVoiceAction::Play { group } => {
+                    if !self.skip {
+                        self.play_system_voice(group).await;
+                    }
+                }
+                SystemVoiceAction::None => self.warn_unsupported(&command),
+            },
             "vostop" => {
                 let milliseconds = if self.skip {
                     0.0
@@ -629,6 +642,14 @@ impl Engine {
             }
             "msgoff" => self.message_visible = false,
             "msgon" => self.message_visible = true,
+            // `user` dispatches optional game-specific UI hooks in native Lua. The
+            // scenario-visible contract is conditional execution followed by normal
+            // continuation; unsupported overlays must not alter cross-game flow.
+            "user" => {
+                let _enabled = command
+                    .string("cond")
+                    .is_none_or(|condition| evaluate_flag_condition(&self.flags, condition));
+            }
             "return" | "title" | "タイトル" => {
                 self.stop_all_audio();
                 self.wait = WaitState::End;
@@ -1238,6 +1259,28 @@ impl Engine {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum SystemVoiceAction<'a> {
+    Stop { milliseconds: f64 },
+    Play { group: &'a str },
+    None,
+}
+
+pub(super) fn system_voice_action(command: &Command, skipped: bool) -> SystemVoiceAction<'_> {
+    if command.integer("stop") == Some(1) {
+        let milliseconds = if skipped {
+            0.0
+        } else {
+            command.number("time").unwrap_or(0.0).max(0.0)
+        };
+        SystemVoiceAction::Stop { milliseconds }
+    } else if let Some(group) = command.string("file").or_else(|| command.string("0")) {
+        SystemVoiceAction::Play { group }
+    } else {
+        SystemVoiceAction::None
+    }
+}
+
 pub(super) fn key_skip_target(command: &Command) -> Option<KeySkipTarget> {
     Some(KeySkipTarget {
         key: command.string("key")?.to_owned(),
@@ -1468,15 +1511,29 @@ pub(super) fn prepare_pending_scene_for_presentation(
     }
 }
 
+pub(super) fn scene_unlock_name(command: &Command) -> Result<Option<&str>, ()> {
+    match command.string("mode").unwrap_or("end") {
+        "end" => Ok(command.string("file").or_else(|| command.string("0"))),
+        "start" | "del" => Ok(None),
+        _ => Err(()),
+    }
+}
+
 pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> {
     match action {
         "びっくり" => Some((120.0, 15.0)),
         "ジャンプ" => Some((300.0, 20.0)),
+        "あくび" => Some((800.0, 12.0)),
         "おじぎ" => Some((600.0, 20.0)),
         "うなづく" => Some((120.0, 10.0)),
         "うんうん" => Some((100.0, 12.0)),
         "いいえ" => Some((120.0, 12.0)),
+        "ゆらゆら" => Some((400.0, 4.0)),
         "縦揺れ" => Some((50.0, 8.0)),
+        // Native scripts may spell simple motion paths as direction initials.
+        // Their time argument is the duration of one leg, like the named paths.
+        "ud" => Some((120.0, 10.0)),
+        "rlr" => Some((120.0, 12.0)),
         "quake" => Some((450.0, 8.0)),
         _ => None,
     }
@@ -1484,11 +1541,12 @@ pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> 
 
 pub(super) fn foreground_animation_duration(action: &str, segment_time: f64) -> f64 {
     let multiplier = match action {
-        "びっくり" | "ジャンプ" => 2.0,
+        "びっくり" | "ジャンプ" | "ud" => 2.0,
+        "あくび" => 4.0,
         "おじぎ" => 2.5,
         "うなづく" => 2.0,
         "うんうん" => 4.0,
-        "いいえ" => 4.0,
+        "いいえ" | "ゆらゆら" | "rlr" => 4.0,
         "縦揺れ" => 9.0,
         _ => 1.0,
     };

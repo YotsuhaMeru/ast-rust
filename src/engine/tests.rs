@@ -17,13 +17,13 @@ use super::{
     render::{TRANSITION_MASK_FRAGMENT, TRANSITION_MASK_VERTEX, external_map_button_source_y},
     resolve_choice,
     runtime::{
-        background_command_is_synchronous, background_transition_duration,
+        SystemVoiceAction, background_command_is_synchronous, background_transition_duration,
         background_transition_post_wait, commit_pending_scene, commit_pending_scene_for_wait,
         external_link_button, finish_scene_mutation, foreground_animation_defaults,
         foreground_animation_duration, foreground_changes_scene_composition,
         image_command_is_synchronous, key_skip_target, milliseconds_to_seconds, rule_mask_alpha,
-        transition_duration, transition_input, transition_post_wait, transition_progress,
-        transition_rule_name,
+        scene_unlock_name, system_voice_action, transition_duration, transition_input,
+        transition_post_wait, transition_progress, transition_rule_name,
     },
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
@@ -43,6 +43,38 @@ use crate::{
 };
 use macroquad::prelude::vec2;
 use std::collections::{HashMap, HashSet};
+
+#[test]
+fn seleob_system_voice_commands_preserve_native_stop_and_play_semantics() {
+    let command = |source: &str| {
+        let root = parse_document(source).unwrap();
+        let Value::Table(arguments) = root.array[0].clone() else {
+            panic!("expected command table");
+        };
+        Command {
+            name: arguments.string("0").unwrap_or("sysvo").to_owned(),
+            arguments,
+        }
+    };
+
+    let stop = command(r#"{{"sysvo",stop=1,time=250}}"#);
+    assert_eq!(
+        system_voice_action(&stop, false),
+        SystemVoiceAction::Stop {
+            milliseconds: 250.0
+        }
+    );
+    assert_eq!(
+        system_voice_action(&stop, true),
+        SystemVoiceAction::Stop { milliseconds: 0.0 }
+    );
+
+    let play = command(r#"{{"sysvo",file="brand"}}"#);
+    assert_eq!(
+        system_voice_action(&play, false),
+        SystemVoiceAction::Play { group: "brand" }
+    );
+}
 
 #[test]
 fn resolves_nested_artemis_image_paths() {
@@ -96,6 +128,24 @@ fn resolves_image_names_with_extensions_and_embedded_paths() {
         [
             "image/bg/ev/ev_com_01/event.png",
             "image/ev/ev_com_01/event.png"
+        ]
+    );
+}
+
+#[test]
+fn resolves_alias_prefixed_seleob_cg_names() {
+    let config = GameConfig::from_table_source(
+        r#"init={system={image_path="image/",fg_ext=".ipt"},mpath={image={cg="cg"}}}"#,
+        "seleob table",
+    )
+    .unwrap();
+
+    assert_eq!(
+        image_candidates(&config, "cg_exbg01", ":cg/"),
+        [
+            "image/cg/cg_exbg01.ipt",
+            "image/cg/exbg01.ipt",
+            "image/cg_exbg01.ipt"
         ]
     );
 }
@@ -206,7 +256,7 @@ fn hamidashi_dialogue_layout_uses_localized_body_font_and_mw_fallbacks() {
     let mut config = GameConfig::from_table_source(source, "Hamidashi table").unwrap();
     config
         .apply_language_table_source(
-            r#"lang={font={adv01={ja={left=360,top=550,size=40,width=740,rubysize=14,spacetop=0,spacemiddle=-12,spacebottom=-6,kerning=-2,style="outline,shadow",color="0xffffff",outlinecolor="0x251008",shadowcolor="0x251008"}},fgname={ja={left=340,top=507,size=50,width=400,spacetop=-11,style="outline,shadow",color="0xF6E4B8",outlinecolor="0x2A140B",shadowcolor="0x2A140B"}}}}"#,
+            r#"lang={font={adv01={ja={left=360,top=550,size=40,width=740,rubysize=14,spacetop=0,spacemiddle=-12,spacebottom=-6,kerning=-2,shadow=1,color="0xffffff",outline=1,outlinecolor="0x251008",shadowcolor="0x251008"}},fgname={ja={left=340,top=507,size=50,width=400,spacetop=-11,shadow=1,color="0xF6E4B8",outline=1,outlinecolor="0x2A140B",shadowcolor="0x2A140B"}}}}"#,
             "Hamidashi Japanese table",
             "ja",
         )
@@ -1086,8 +1136,12 @@ fn framed_foreground_face_replacement_is_not_a_composition_change() {
         duration: 0.25,
         entry_x: 0.0,
         entry_y: 0.0,
+        frame_x: 0.0,
+        frame_y: 0.0,
         center_x: 960.0,
         center_y: 360.0,
+        configured_center_x: 960.0,
+        configured_center_y: 360.0,
     });
 
     assert!(!foreground_changes_scene_composition(&scene, &replacement));
@@ -1143,6 +1197,64 @@ fn framed_foreground_matches_native_frame_mapping_and_lifecycle() {
         11.0
     ));
     assert!(frames.is_empty());
+}
+
+#[test]
+fn framed_foreground_base_coordinates_override_table_center() {
+    let config = GameConfig::from_table_source(
+        r#"init={fg_fade=250,system={game_width=1280,game_height=720}}
+        csv={fgframe={float_char={lv=10,fx=200,fy=300,x=0,y=100},["出上"]={y=120}}}"#,
+        "seleob frame table",
+    )
+    .unwrap();
+    let command = framed_foreground_command(
+        r#"{{"fgf",frame="float_char",ch="ファイブ",disp="出上",basex=640,mode=3}}"#,
+    );
+    let mut frames = Vec::<FramedForeground>::new();
+    let mut foregrounds = Vec::new();
+    assert!(apply_framed_foreground_to(
+        &config,
+        &mut frames,
+        &mut foregrounds,
+        &command,
+        0.0
+    ));
+    assert_eq!((frames[0].center_x, frames[0].center_y), (640.0, 300.0));
+    assert_eq!(
+        (frames[0].configured_center_x, frames[0].configured_center_y),
+        (200.0, 300.0)
+    );
+    assert_eq!((frames[0].frame_x, frames[0].frame_y), (0.0, 100.0));
+    assert_eq!(
+        framed_foreground_offset(&frames[0], 0.0),
+        vec2(440.0, 220.0)
+    );
+    assert_eq!(
+        framed_foreground_offset(&frames[0], 0.25),
+        vec2(440.0, 100.0)
+    );
+
+    apply_foreground_to(
+        &mut foregrounds,
+        &mut HashMap::new(),
+        &foreground_command(
+            r#"{{"fg",ch="ファイブ",file="fiv_noa0200",x=-50,y=-150,id=21,mode=3}}"#,
+        ),
+    );
+    assert!(attach_foreground_to_frame(
+        &mut frames,
+        &mut foregrounds,
+        "ファイブ",
+        640.0
+    ));
+    assert_eq!(frames[0].foreground.as_ref().unwrap().x, -490.0);
+
+    let vertical_override = framed_foreground_command(
+        r#"{{"fgf",frame="float_char",ch="ファイブ",basex=220,basey=50,mode=3}}"#,
+    );
+    let frame = framed_foreground_from_command(&config, &vertical_override, 0.0).unwrap();
+    assert_eq!((frame.center_x, frame.center_y), (220.0, 50.0));
+    assert_eq!(framed_foreground_offset(&frame, 0.25), vec2(20.0, -150.0));
 }
 
 #[test]
@@ -1207,14 +1319,24 @@ fn describes_unsupported_foreground_animation() {
 #[test]
 fn foreground_animation_timings_match_native_tween_sequences() {
     assert_eq!(foreground_animation_defaults("おじぎ"), Some((600.0, 20.0)));
+    assert_eq!(foreground_animation_defaults("あくび"), Some((800.0, 12.0)));
     assert_eq!(foreground_animation_duration("びっくり", 120.0), 240.0);
+    assert_eq!(foreground_animation_duration("あくび", 800.0), 3_200.0);
     assert_eq!(foreground_animation_duration("おじぎ", 600.0), 1_500.0);
     assert_eq!(foreground_animation_duration("うなづく", 120.0), 240.0);
     assert_eq!(foreground_animation_duration("うんうん", 100.0), 400.0);
     assert_eq!(foreground_animation_duration("いいえ", 120.0), 480.0);
+    assert_eq!(
+        foreground_animation_defaults("ゆらゆら"),
+        Some((400.0, 4.0))
+    );
+    assert_eq!(foreground_animation_duration("ゆらゆら", 400.0), 1_600.0);
+    assert_eq!(foreground_animation_defaults("ud"), Some((120.0, 10.0)));
+    assert_eq!(foreground_animation_duration("ud", 1_000.0), 2_000.0);
+    assert_eq!(foreground_animation_defaults("rlr"), Some((120.0, 12.0)));
+    assert_eq!(foreground_animation_duration("rlr", 1_000.0), 4_000.0);
     assert_eq!(foreground_animation_duration("縦揺れ", 50.0), 450.0);
     assert_eq!(foreground_animation_defaults("停止"), None);
-    assert_eq!(foreground_animation_defaults("ゆらゆら"), None);
 }
 
 #[test]
@@ -1232,6 +1354,11 @@ fn foreground_animation_offsets_follow_native_keyframes() {
     assert_eq!(layer_animation_offset(&surprise, 10.12).y, -15.0);
     assert_eq!(layer_animation_offset(&surprise, 10.24).y, 0.0);
 
+    let yawn = animation("あくび", 3.2, 12.0);
+    assert_eq!(layer_animation_offset(&yawn, 10.8).y, -12.0);
+    assert_eq!(layer_animation_offset(&yawn, 12.4).y, -18.0);
+    assert_eq!(layer_animation_offset(&yawn, 13.2).y, 0.0);
+
     let bow = animation("おじぎ", 1.5, 20.0);
     assert_eq!(layer_animation_offset(&bow, 10.6).y, 20.0);
     assert_eq!(layer_animation_offset(&bow, 11.5).y, 0.0);
@@ -1240,6 +1367,62 @@ fn foreground_animation_offsets_follow_native_keyframes() {
     assert_eq!(layer_animation_offset(&denial, 10.12).x, -12.0);
     assert_eq!(layer_animation_offset(&denial, 10.24).x, 12.0);
     assert_eq!(layer_animation_offset(&denial, 10.48).x, 0.0);
+
+    let sway = animation("ゆらゆら", 1.6, 4.0);
+    assert_eq!(layer_animation_offset(&sway, 10.4).x, -4.0);
+    assert_eq!(layer_animation_offset(&sway, 10.8).x, 4.0);
+    assert_eq!(layer_animation_offset(&sway, 11.6).x, 0.0);
+
+    let up_down = animation("ud", 2.0, 10.0);
+    assert_eq!(layer_animation_offset(&up_down, 10.0), vec2(0.0, 0.0));
+    assert_eq!(layer_animation_offset(&up_down, 11.0).y, -10.0);
+    assert_eq!(layer_animation_offset(&up_down, 12.0), vec2(0.0, 0.0));
+
+    let right_left_right = animation("rlr", 4.0, 12.0);
+    assert_eq!(
+        layer_animation_offset(&right_left_right, 10.0),
+        vec2(0.0, 0.0)
+    );
+    assert_eq!(layer_animation_offset(&right_left_right, 11.0).x, 12.0);
+    assert_eq!(layer_animation_offset(&right_left_right, 12.0).x, -12.0);
+    assert_eq!(layer_animation_offset(&right_left_right, 13.0).x, 12.0);
+    assert_eq!(
+        layer_animation_offset(&right_left_right, 14.0),
+        vec2(0.0, 0.0)
+    );
+}
+
+#[test]
+fn scene_commands_follow_native_unlock_modes() {
+    let command = |mode: Option<&str>, file: Option<&str>| {
+        let mut arguments = Table::default();
+        if let Some(mode) = mode {
+            arguments
+                .fields
+                .insert("mode".to_owned(), Value::String(mode.to_owned()));
+        }
+        if let Some(file) = file {
+            arguments
+                .fields
+                .insert("file".to_owned(), Value::String(file.to_owned()));
+        }
+        Command {
+            name: "scene".to_owned(),
+            arguments,
+        }
+    };
+
+    assert_eq!(
+        scene_unlock_name(&command(None, Some("scene10"))),
+        Ok(Some("scene10"))
+    );
+    assert_eq!(
+        scene_unlock_name(&command(Some("end"), Some("scene13"))),
+        Ok(Some("scene13"))
+    );
+    assert_eq!(scene_unlock_name(&command(Some("start"), None)), Ok(None));
+    assert_eq!(scene_unlock_name(&command(Some("del"), None)), Ok(None));
+    assert_eq!(scene_unlock_name(&command(Some("unknown"), None)), Err(()));
 }
 
 #[test]
@@ -1730,6 +1913,21 @@ fn resolves_raspberry_movie_from_table_layout() {
         ogv_movie_path
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolves_real_totsu_opening_movie_from_native_alias() {
+    let assets_root = std::path::Path::new("dev/unpacked_assets_totsu");
+    let game_root = std::path::Path::new("gamepfs/totsu");
+    let movie_path = game_root.join("movie/o4p6jwsag.dat");
+    if !assets_root.is_dir() || !movie_path.is_file() {
+        return;
+    }
+
+    let assets = AssetSource::open_with_external_root(assets_root, game_root.to_owned()).unwrap();
+
+    assert_eq!(assets.config().movie_file("op"), "o4p6jwsag");
+    assert_eq!(resolve_movie_path(&assets, "op").unwrap(), movie_path);
 }
 
 #[test]

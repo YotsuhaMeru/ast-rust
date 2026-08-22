@@ -25,8 +25,7 @@ use self::{
     },
     media::{
         StaffImagePart, movie_finished, resolve_movie_path_with_extension, spawn_movie_audio,
-        spawn_movie_decoder, staff_image_base, staff_image_composite, staff_roll_bgm,
-        staff_roll_duration, staff_roll_spec,
+        spawn_movie_decoder, staff_image_base, staff_image_composite, staff_roll_duration,
     },
     scene::{
         activate_image_tweens, animation_frame_at, apply_background_layer_to, apply_foreground_to,
@@ -205,9 +204,17 @@ struct FramedForeground {
     #[serde(default)]
     entry_y: f32,
     #[serde(default)]
+    frame_x: f32,
+    #[serde(default)]
+    frame_y: f32,
+    #[serde(default)]
     center_x: f32,
     #[serde(default)]
     center_y: f32,
+    #[serde(default)]
+    configured_center_x: f32,
+    #[serde(default)]
+    configured_center_y: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

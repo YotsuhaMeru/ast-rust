@@ -293,7 +293,7 @@ pub(super) fn framed_foreground_from_command(
     }
     let frame = command.string("frame").unwrap_or("frame_rt");
     let frame_record = config.foreground_frame(frame);
-    let (center_x, center_y) = frame_record
+    let (default_center_x, default_center_y) = frame_record
         .map(|record| {
             (
                 record.integer("fx").unwrap_or(config.stage_width / 2) as f32,
@@ -301,6 +301,14 @@ pub(super) fn framed_foreground_from_command(
             )
         })
         .or_else(|| legacy_frame_center(frame))?;
+    // Artemis allows a framed foreground command to relocate a configured frame.
+    // `basex`/`basey` are absolute frame centers, not offsets for the attached fg.
+    let center_x = command
+        .number("basex")
+        .map_or(default_center_x, |x| x as f32);
+    let center_y = command
+        .number("basey")
+        .map_or(default_center_y, |y| y as f32);
     let entry = config.foreground_frame(command.string("disp").unwrap_or("none"));
     Some(FramedForeground {
         frame: frame.to_owned(),
@@ -334,8 +342,16 @@ pub(super) fn framed_foreground_from_command(
         entry_y: entry
             .and_then(|record| record.integer("y"))
             .map_or(0.0, |value| value as f32),
+        frame_x: frame_record
+            .and_then(|record| record.integer("x"))
+            .map_or(0.0, |value| value as f32),
+        frame_y: frame_record
+            .and_then(|record| record.integer("y"))
+            .map_or(0.0, |value| value as f32),
         center_x,
         center_y,
+        configured_center_x: default_center_x,
+        configured_center_y: default_center_y,
     })
 }
 
@@ -393,7 +409,7 @@ pub(super) fn attach_foreground_to_frame(
         return false;
     };
     let mut layer = foregrounds.remove(index);
-    layer.x += frame.center_x - stage_center_x;
+    layer.x += frame.configured_center_x - stage_center_x;
     frame.foreground = Some(layer);
     true
 }
@@ -408,7 +424,11 @@ fn legacy_frame_center(frame: &str) -> Option<(f32, f32)> {
 
 pub(super) fn framed_foreground_offset(frame: &FramedForeground, now: f64) -> Vec2 {
     let progress = ((now - frame.started) / frame.duration).clamp(0.0, 1.0) as f32;
-    vec2(frame.entry_x, frame.entry_y) * (1.0 - progress)
+    let base_offset = vec2(
+        frame.frame_x + frame.center_x - frame.configured_center_x,
+        frame.frame_y + frame.center_y - frame.configured_center_y,
+    );
+    base_offset + vec2(frame.entry_x, frame.entry_y) * (1.0 - progress)
 }
 
 pub(super) fn message_portrait_path(path: &str) -> String {
@@ -475,6 +495,18 @@ pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Ve
         "びっくり" | "ジャンプ" => {
             vec2(0.0, sample_keyframes(progress, &[0.0, -size, 0.0]))
         }
+        "あくび" => vec2(
+            0.0,
+            sample_timed_keyframes(
+                progress,
+                &[
+                    (0.0, 0.0),
+                    (0.25, -size),
+                    (0.75, -(size / 0.66).floor()),
+                    (1.0, 0.0),
+                ],
+            ),
+        ),
         "おじぎ" => vec2(
             0.0,
             sample_timed_keyframes(
@@ -493,8 +525,13 @@ pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Ve
             0.0,
             sample_keyframes(progress, &[0.0, size, 0.0, size, 0.0]),
         ),
-        "いいえ" => vec2(
+        "ud" => vec2(0.0, sample_keyframes(progress, &[0.0, -size, 0.0])),
+        "いいえ" | "ゆらゆら" => vec2(
             sample_keyframes(progress, &[0.0, -size, size, -size, 0.0]),
+            0.0,
+        ),
+        "rlr" => vec2(
+            sample_keyframes(progress, &[0.0, size, -size, size, 0.0]),
             0.0,
         ),
         "縦揺れ" => {

@@ -25,10 +25,15 @@ pub(super) fn resolve_movie_path_with_extension(
     preferred_extension: Option<&str>,
 ) -> Option<PathBuf> {
     let config = assets.config();
-    let mut names = vec![logical_name];
+    let physical_name = config.movie_file(logical_name);
+    let mut names = vec![physical_name];
+    if physical_name != logical_name {
+        names.push(logical_name);
+    }
     if logical_name == "op" {
-        // Hamidashi's externally converted opening uses this obfuscated physical
-        // filename. Keep it as a compatibility fallback after the logical name.
+        // Older Hamidashi tables do not expose this alias. Keep the externally
+        // converted physical filename as a compatibility fallback after native
+        // table metadata and the logical name.
         names.push("omt2rs7");
     }
     let native_extension = config.movie_extension.trim_start_matches('.');
@@ -137,14 +142,6 @@ pub(super) fn movie_finished(player: &mut Child) -> bool {
     player.try_wait().ok().flatten().is_some()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct StaffRollSpec {
-    pub(super) background: &'static str,
-    pub(super) text: &'static str,
-    pub(super) fallback_bgm: &'static str,
-    pub(super) bgm_index: Option<usize>,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct StaffImagePart {
     pub(super) key: String,
@@ -156,32 +153,6 @@ pub(super) struct StaffImagePart {
 pub(super) struct StaffImageComposite {
     pub(super) height: f32,
     pub(super) parts: Vec<StaffImagePart>,
-}
-
-pub(super) fn staff_roll_spec(character: &str) -> Option<StaffRollSpec> {
-    let (background, text, fallback_bgm, bgm_index) = match character {
-        "妃愛" => ("hiy_bg", "hiy_tx", "bgm_hiy", None),
-        "華乃" => ("kan_bg", "kan_tx", "bgm_kan", None),
-        "あすみ" => ("asu_bg", "asu_tx", "bgm_asu", None),
-        "詩桜" => ("shi_bg", "shi_tx", "bgm_shi", None),
-        "瑠莉" => ("z01_bg", "z01_tx", "bgm_ed1", Some(0)),
-        "美琴" => ("z02_bg", "z02_tx", "bgm_ed2", Some(1)),
-        "悠" => ("z03_bg", "z03_tx", "bgm_ed3", Some(2)),
-        "みなと" => ("z04_bg", "z04_tx", "bgm_ed4", Some(3)),
-        _ => return None,
-    };
-    Some(StaffRollSpec {
-        background,
-        text,
-        fallback_bgm,
-        bgm_index,
-    })
-}
-
-pub(super) fn staff_roll_bgm(config: &crate::config::GameConfig, spec: StaffRollSpec) -> &str {
-    spec.bgm_index
-        .and_then(|index| config.staff_bgm(index))
-        .unwrap_or(spec.fallback_bgm)
 }
 
 pub(super) fn staff_image_base(config: &crate::config::GameConfig, language: &str) -> String {
@@ -263,40 +234,8 @@ pub(super) fn staff_roll_duration(assets: &AssetSource, bgm: &str) -> Option<f64
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_staff_image_composite, staff_image_base, staff_roll_bgm, staff_roll_spec};
+    use super::{parse_staff_image_composite, staff_image_base};
     use crate::config::GameConfig;
-
-    #[test]
-    fn maps_all_staff_roll_routes_for_both_games() {
-        for character in [
-            "妃愛",
-            "華乃",
-            "あすみ",
-            "詩桜",
-            "瑠莉",
-            "美琴",
-            "悠",
-            "みなと",
-        ] {
-            assert!(staff_roll_spec(character).is_some());
-        }
-        assert!(staff_roll_spec("unknown").is_none());
-    }
-
-    #[test]
-    fn raspberry_staff_bgm_uses_table_array_with_native_fallback() {
-        let spec = staff_roll_spec("悠").unwrap();
-        let configured = GameConfig::from_table_source(
-            r#"init={staff_bgm={"custom1","custom2","custom3","custom4"}}"#,
-            "staff BGM test",
-        )
-        .unwrap();
-        assert_eq!(staff_roll_bgm(&configured, spec), "custom3");
-        assert_eq!(staff_roll_bgm(&GameConfig::default(), spec), "bgm_ed3");
-
-        let hamidashi = staff_roll_spec("妃愛").unwrap();
-        assert_eq!(staff_roll_bgm(&configured, hamidashi), "bgm_hiy");
-    }
 
     #[test]
     fn staff_base_uses_configured_language_directory_only_when_present() {

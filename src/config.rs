@@ -24,6 +24,13 @@ impl TableRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaffRollSpec {
+    pub background: String,
+    pub text: String,
+    pub bgm: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameConfig {
     pub game_title: String,
     pub script_path: String,
@@ -63,11 +70,13 @@ pub struct GameConfig {
     pub voice_fade_milliseconds: i64,
     image_aliases: BTreeMap<String, String>,
     sound_aliases: BTreeMap<String, String>,
+    movie_aliases: BTreeMap<String, String>,
     language_directories: BTreeMap<String, String>,
     system_voice_groups: BTreeMap<String, Vec<String>>,
     foreground_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
     staff_directories: BTreeMap<String, String>,
     staff_bgm: Vec<String>,
+    staff_rolls: BTreeMap<String, StaffRollSpec>,
     fonts: BTreeMap<String, TableRecord>,
     ui_map: BTreeMap<String, TableRecord>,
     message_window: BTreeMap<String, TableRecord>,
@@ -111,11 +120,13 @@ impl Default for GameConfig {
             voice_fade_milliseconds: 150,
             image_aliases: default_image_aliases(),
             sound_aliases: default_sound_aliases(),
+            movie_aliases: BTreeMap::new(),
             language_directories: BTreeMap::new(),
             system_voice_groups: BTreeMap::new(),
             foreground_positions: BTreeMap::new(),
             staff_directories: BTreeMap::new(),
             staff_bgm: Vec::new(),
+            staff_rolls: BTreeMap::new(),
             fonts: BTreeMap::new(),
             ui_map: BTreeMap::new(),
             message_window: BTreeMap::new(),
@@ -208,6 +219,21 @@ impl GameConfig {
                 config.sound_aliases = string_fields(sound);
             }
         }
+        if let Some(movies) = root.table("movie") {
+            config.movie_aliases = movies
+                .fields
+                .iter()
+                .filter_map(|(name, value)| match value {
+                    Value::Table(movie) => movie
+                        .string("file")
+                        .map(|file| (name.clone(), file.to_owned())),
+                    Value::String(file) | Value::Identifier(file) => {
+                        Some((name.clone(), file.clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
         if let Some(language) = root.table("lang") {
             config.language_directories = string_fields(language);
         }
@@ -223,6 +249,7 @@ impl GameConfig {
             config.ui_map = record_fields(csv.table("ui_map"));
             config.message_window = record_fields(csv.table("mw"));
             config.foreground_frames = record_fields(csv.table("fgframe"));
+            config.staff_rolls = staff_roll_fields(csv.table("staff"));
         }
         if let Some(system_voices) = csv
             .as_ref()
@@ -287,6 +314,55 @@ impl GameConfig {
             };
             let resolved = record.table(language).unwrap_or(record);
             self.fonts.insert(font_name.clone(), table_record(resolved));
+        }
+        Ok(())
+    }
+
+    /// Applies route definitions from legacy Artemis staff extensions.
+    ///
+    /// Older engine revisions kept these records in a local Lua table instead
+    /// of `csv.staff`. Existing native table records always take precedence.
+    pub fn apply_staff_extension_source(&mut self, source: &str, name: &str) -> Result<()> {
+        let Some(table_source) = local_table_source(source, "tx") else {
+            return Ok(());
+        };
+        let routes = parse_named_table(&table_source, "tx")?
+            .with_context(|| format!("{name} does not define its tx route table"))?;
+
+        for (character, value) in &routes.fields {
+            if self.staff_rolls.contains_key(character) {
+                continue;
+            }
+            let spec = match value {
+                Value::Table(route) => {
+                    let (Some(background), Some(text), Some(bgm)) =
+                        (route.string("bg"), route.string("tx"), route.string("bgm"))
+                    else {
+                        continue;
+                    };
+                    Some(StaffRollSpec {
+                        background: background.to_owned(),
+                        text: text.to_owned(),
+                        bgm: bgm.to_owned(),
+                    })
+                }
+                Value::Number(index) => {
+                    let index = usize::try_from(*index as i64)
+                        .ok()
+                        .and_then(|i| i.checked_sub(1));
+                    index.and_then(|index| {
+                        Some(StaffRollSpec {
+                            background: format!("z{:02}_bg", index + 1),
+                            text: format!("z{:02}_tx", index + 1),
+                            bgm: self.staff_bgm(index)?.to_owned(),
+                        })
+                    })
+                }
+                _ => None,
+            };
+            if let Some(spec) = spec {
+                self.staff_rolls.insert(character.clone(), spec);
+            }
         }
         Ok(())
     }
@@ -366,6 +442,13 @@ impl GameConfig {
         join(&self.sound_directory(alias), &file)
     }
 
+    pub fn movie_file<'a>(&'a self, logical_name: &'a str) -> &'a str {
+        self.movie_aliases
+            .get(logical_name)
+            .map(String::as_str)
+            .unwrap_or(logical_name)
+    }
+
     pub fn system_voice_assets(&self, group: &str) -> Vec<String> {
         self.system_voice_groups
             .get(group)
@@ -398,6 +481,10 @@ impl GameConfig {
 
     pub fn staff_bgm(&self, index: usize) -> Option<&str> {
         self.staff_bgm.get(index).map(String::as_str)
+    }
+
+    pub fn staff_roll_spec(&self, character: &str) -> Option<&StaffRollSpec> {
+        self.staff_rolls.get(character)
     }
 
     #[allow(dead_code)] // Consumed by the table-driven UI integration in Subtask 3.
@@ -521,6 +608,71 @@ fn table_record(table: &crate::parser::Table) -> TableRecord {
     }
 }
 
+fn staff_roll_fields(table: Option<&crate::parser::Table>) -> BTreeMap<String, StaffRollSpec> {
+    table
+        .into_iter()
+        .flat_map(|table| &table.fields)
+        .filter_map(|(character, value)| {
+            let Value::Table(route) = value else {
+                return None;
+            };
+            let background = table_array_string(route.table("bg")?, 1)?;
+            let text = table_array_string(route.table("text")?, 1)?;
+            let bgm = route.string("bgm")?.to_owned();
+            Some((
+                character.clone(),
+                StaffRollSpec {
+                    background,
+                    text,
+                    bgm,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn table_array_string(table: &crate::parser::Table, index: usize) -> Option<String> {
+    match table.array.get(index)? {
+        Value::String(value) | Value::Identifier(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn local_table_source(source: &str, variable: &str) -> Option<String> {
+    let marker = format!("local {variable}");
+    let start = source.find(&marker)?;
+    let assignment = source[start..].find('=')? + start;
+    let open = source[assignment..].find('{')? + assignment;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut escaped = false;
+    for (offset, character) in source[open..].char_indices() {
+        if let Some(active_quote) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' {
+                escaped = true;
+            } else if character == active_quote {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '"' | '\'' => quote = Some(character),
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    let end = open + offset + character.len_utf8();
+                    return Some(format!("{variable}={}", &source[open..end]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn position_fields(table: &crate::parser::Table) -> BTreeMap<String, (i32, i32)> {
     table
         .fields
@@ -641,11 +793,25 @@ mod tests {
         assert_eq!(config.staff_bgm(0), Some("bgm_ed1"));
         assert_eq!(config.staff_bgm(3), Some("bgm_ed4"));
         assert_eq!(config.staff_bgm(4), None);
+        assert_eq!(config.movie_file("op"), "op");
         assert_eq!(config.movie_path, "movie/");
         assert_eq!(config.movie_extension, ".wmv");
         assert_eq!(config.font_path, "font/SourceHanSans-Bold.otf");
         assert_eq!(config.start_script_name(), "gamestart.ast");
         assert_eq!(config.foreground_position("tmn_z1b", "b0023"), None);
+    }
+
+    #[test]
+    fn parses_table_driven_movie_aliases() {
+        let config = GameConfig::from_table_source(
+            r#"init={movie={op={file="o4p6jwsag",skip=2},digest="dcpyzcv3t"}}"#,
+            "Totsu table",
+        )
+        .unwrap();
+
+        assert_eq!(config.movie_file("op"), "o4p6jwsag");
+        assert_eq!(config.movie_file("digest"), "dcpyzcv3t");
+        assert_eq!(config.movie_file("unknown"), "unknown");
     }
 
     #[test]
@@ -799,6 +965,94 @@ mod tests {
         assert_eq!(
             config.foreground_frame("出左").unwrap().integer("x"),
             Some(80)
+        );
+    }
+
+    #[test]
+    fn staff_roll_routes_are_isolated_per_game_configuration() {
+        let mut hamidashi =
+            GameConfig::from_table_source(r#"init={staff={ja="ja/"}} csv={}"#, "Hamidashi table")
+                .unwrap();
+        hamidashi
+            .apply_staff_extension_source(
+                r#"function staffroll2(p)
+                    local tx = { ["妃愛"] = { bg="hiy_bg", tx="hiy_tx", bgm="bgm_hiy" } }
+                end"#,
+                "Hamidashi staff extension",
+            )
+            .unwrap();
+        let totsu = GameConfig::from_table_source(
+            r#"init={staff={ja=""}} csv={staff={
+                ["妃愛"]={bgm="bgm39",bg={"staff.r.bg","hiy_bg_new"},text={"staff.r.pg","hiy_tx_new"}}
+            }}"#,
+            "Totsu table",
+        )
+        .unwrap();
+
+        assert_eq!(
+            hamidashi.staff_roll_spec("妃愛"),
+            Some(&StaffRollSpec {
+                background: "hiy_bg".to_owned(),
+                text: "hiy_tx".to_owned(),
+                bgm: "bgm_hiy".to_owned(),
+            })
+        );
+        assert_eq!(
+            totsu.staff_roll_spec("妃愛"),
+            Some(&StaffRollSpec {
+                background: "hiy_bg_new".to_owned(),
+                text: "hiy_tx_new".to_owned(),
+                bgm: "bgm39".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn raspberry_legacy_staff_routes_use_the_active_games_bgm_table() {
+        let mut config = GameConfig::from_table_source(
+            r#"init={staff_bgm={"custom1","custom2","custom3","custom4"}}"#,
+            "Raspberry table",
+        )
+        .unwrap();
+        config
+            .apply_staff_extension_source(
+                r#"function staffroll2(p)
+                    local tx = { ["瑠莉"]=1, ["美琴"]=2, ["悠"]=3, ["みなと"]=4 }
+                end"#,
+                "Raspberry staff extension",
+            )
+            .unwrap();
+
+        assert_eq!(
+            config.staff_roll_spec("悠"),
+            Some(&StaffRollSpec {
+                background: "z03_bg".to_owned(),
+                text: "z03_tx".to_owned(),
+                bgm: "custom3".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn native_staff_routes_take_precedence_over_legacy_extension_records() {
+        let mut config = GameConfig::from_table_source(
+            r#"init={} csv={staff={
+                ["妃愛"]={bgm="bgm39",bg={"id","native_bg"},text={"id","native_tx"}}
+            }}"#,
+            "native staff table",
+        )
+        .unwrap();
+        config
+            .apply_staff_extension_source(
+                r#"local tx = { ["妃愛"]={bg="legacy_bg",tx="legacy_tx",bgm="legacy_bgm"} }"#,
+                "legacy staff extension",
+            )
+            .unwrap();
+
+        assert_eq!(config.staff_roll_spec("妃愛").unwrap().bgm, "bgm39");
+        assert_eq!(
+            config.staff_roll_spec("妃愛").unwrap().background,
+            "native_bg"
         );
     }
 

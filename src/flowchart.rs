@@ -279,13 +279,12 @@ fn assign_depths(
     if nodes.is_empty() {
         return;
     }
-    let start_script = normalize_name(start_script, script_extension);
-    let root = nodes
-        .iter()
-        .position(|node| normalize_name(&node.script, script_extension) == start_script)
-        .unwrap_or(0);
-    nodes[root].depth = 0;
-    let mut queue = VecDeque::from([root]);
+    let roots = flow_roots(nodes, script_extension, start_script);
+    let mut queue = VecDeque::new();
+    for root in roots {
+        nodes[root].depth = 0;
+        queue.push_back(root);
+    }
     while let Some(from) = queue.pop_front() {
         let next_depth = nodes[from].depth.saturating_add(1);
         for edge in edges.iter().filter(|edge| edge.from == from) {
@@ -305,6 +304,33 @@ fn assign_depths(
         if node.depth == usize::MAX {
             node.depth = unreachable_depth;
         }
+    }
+}
+
+fn flow_roots(nodes: &[FlowNode], script_extension: &str, start_script: &str) -> Vec<usize> {
+    let configured_start = normalize_name(start_script, script_extension);
+    if let Some(root) = nodes
+        .iter()
+        .position(|node| normalize_name(&node.script, script_extension) == configured_start)
+    {
+        return vec![root];
+    }
+
+    let numbered_starts = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let normalized = normalize_name(&node.script, script_extension);
+            let stem = normalized.strip_suffix(&script_extension.to_ascii_lowercase())?;
+            let number = stem.strip_prefix("start")?;
+            (!number.is_empty() && number.chars().all(|character| character.is_ascii_digit()))
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
+    if numbered_starts.is_empty() {
+        vec![0]
+    } else {
+        numbered_starts
     }
 }
 
@@ -448,5 +474,58 @@ mod tests {
             .find(|edge| graph.nodes[edge.to].script == "fallback.ast")
             .unwrap();
         assert!(fallback.fallback);
+    }
+
+    #[test]
+    fn uses_numbered_character_start_scripts_when_configured_start_is_absent() {
+        let graph = FlowGraph::from_scripts(vec![
+            (
+                "01_route.ast".to_owned(),
+                script(r#"ast={{{"excall",file="ending"}}}"#),
+            ),
+            ("ending.ast".to_owned(), script(r#"ast={{{"return"}}}"#)),
+            (
+                "start01.ast".to_owned(),
+                script(r#"ast={{{"selback",file="01_route"},{"excall",file="01_route"}}}"#),
+            ),
+            (
+                "start02.ast".to_owned(),
+                script(r#"ast={{{"selback",file="02_route"},{"excall",file="02_route"}}}"#),
+            ),
+            (
+                "02_route.ast".to_owned(),
+                script(r#"ast={{{"excall",file="ending"}}}"#),
+            ),
+        ]);
+
+        let depth = |name: &str| {
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.script == name)
+                .unwrap()
+                .depth
+        };
+        assert_eq!(depth("start01.ast"), 0);
+        assert_eq!(depth("start02.ast"), 0);
+        assert_eq!(depth("01_route.ast"), 1);
+        assert_eq!(depth("02_route.ast"), 1);
+        assert_eq!(depth("ending.ast"), 2);
+    }
+
+    #[test]
+    fn configured_start_takes_priority_over_numbered_start_scripts() {
+        let graph = FlowGraph::from_scripts(vec![
+            (
+                "gamestart.ast".to_owned(),
+                script(r#"ast={{{"excall",file="route"}}}"#),
+            ),
+            ("route.ast".to_owned(), script(r#"ast={{{"return"}}}"#)),
+            ("start01.ast".to_owned(), script(r#"ast={{{"return"}}}"#)),
+        ]);
+
+        assert_eq!(graph.nodes[0].depth, 0);
+        assert_eq!(graph.nodes[1].depth, 1);
+        assert_eq!(graph.nodes[2].depth, 3);
     }
 }

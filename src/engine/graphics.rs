@@ -99,6 +99,23 @@ pub(super) fn image_candidates(
         }
     }
 
+    // Older Artemis scripts sometimes repeat the logical directory alias in
+    // the filename (for example `path=":cg/", file="cg_exbg01"`) while the
+    // archive stores `image/cg/exbg01`. Native image lookup accepts both forms.
+    // Keep the literal candidate first so games that really include the prefix
+    // remain compatible.
+    let alias = logical_path.split('/').next().unwrap_or_default();
+    if !file.contains('/')
+        && !alias.is_empty()
+        && let Some(stripped) = file.strip_prefix(&format!("{alias}_"))
+        && !stripped.is_empty()
+    {
+        let alias_stripped = format!("{base}/{stripped}{}", config.image_extension);
+        if !candidates.contains(&alias_stripped) {
+            candidates.push(alias_stripped);
+        }
+    }
+
     // Some AST commands provide a path relative to the image root (or include
     // a physical asset prefix) even when a tag path is also present.
     let root_candidate = if file.starts_with("image/") || file.starts_with("system/") {
@@ -250,7 +267,6 @@ impl DialogueLayout {
         );
         let configured_body_font_size = record_u16(body, "size", 28);
         let ruby_size = record_u16(body, "rubysize", 0);
-        let body_style = body.and_then(|record| record.string("style")).unwrap_or("");
         let configured_speaker_font_size = record_u16(speaker_font, "size", 27);
         let speaker_top_spacing = record_number(speaker_font, "spacetop", 0.0);
         // Like body text, Artemis spacing participates in the font cell rather
@@ -297,14 +313,8 @@ impl DialogueLayout {
             body_line_height,
             body_kerning: record_number(body, "kerning", 0.0),
             body_color: record_color(body, "color", WHITE),
-            body_outline_color: body_style
-                .split(',')
-                .any(|style| style.trim() == "outline")
-                .then(|| record_color(body, "outlinecolor", BLACK)),
-            body_shadow_color: body_style
-                .split(',')
-                .any(|style| style.trim() == "shadow")
-                .then(|| record_color(body, "shadowcolor", BLACK)),
+            body_outline_color: font_effect_color(body, "outline", "outlinecolor"),
+            body_shadow_color: font_effect_color(body, "shadow", "shadowcolor"),
             speaker: Rect::new(
                 record_number(
                     speaker_font.or(speaker_window),
@@ -422,11 +432,11 @@ fn font_effect_color(
     color_field: &str,
 ) -> Option<Color> {
     let record = record?;
-    record
-        .string("style")?
-        .split(',')
-        .any(|style| style.trim() == effect)
-        .then(|| record_color(Some(record), color_field, BLACK))
+    let enabled_by_flag = record.integer(effect).is_some_and(|value| value != 0);
+    let enabled_by_style = record
+        .string("style")
+        .is_some_and(|styles| styles.split(',').any(|style| style.trim() == effect));
+    (enabled_by_flag || enabled_by_style).then(|| record_color(Some(record), color_field, BLACK))
 }
 
 pub(super) fn draw_dialogue(

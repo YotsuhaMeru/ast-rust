@@ -14,6 +14,10 @@ impl Engine {
         let Some(path) = resolve_movie_path_with_extension(&self.assets, file, preferred_extension)
         else {
             self.status = format!("Movie asset not found: {file}");
+            eprintln!(
+                "[load error] movie asset was not found: game={:?}, file={file:?}, preferred_extension={preferred_extension:?}",
+                self.assets.config().game_title
+            );
             return false;
         };
         if preserve_voice {
@@ -30,7 +34,7 @@ impl Engine {
         let Some(mut decoder) = spawn_movie_decoder(&path, movie_width, movie_height) else {
             self.status = "FFmpeg was not found; movie playback is unavailable".to_owned();
             eprintln!(
-                "[WARN] game={:?} unable to start FFmpeg for movie {:?}; install FFmpeg or place ffmpeg.exe beside the runtime",
+                "[load error] game={:?} unable to start FFmpeg for movie {:?}; install FFmpeg or place ffmpeg.exe beside the runtime",
                 self.assets.config().game_title,
                 path.display()
             );
@@ -106,17 +110,20 @@ impl Engine {
     }
 
     pub(super) async fn play_staff_roll(&mut self, character: &str) {
-        let Some(spec) = staff_roll_spec(character) else {
+        let Some(spec) = self.assets.config().staff_roll_spec(character) else {
             self.status = format!("Unknown staff-roll route: {character}");
             return;
         };
+        let background_name = spec.background.clone();
+        let text_name = spec.text.clone();
+        let bgm = spec.bgm.clone();
         let base = staff_image_base(self.assets.config(), "ja");
-        let Some(background) = staff_image_composite(&self.assets, &base, spec.background) else {
+        let Some(background) = staff_image_composite(&self.assets, &base, &background_name) else {
             self.status =
                 format!("Staff-roll background metadata or assets not found for {character}");
             return;
         };
-        let Some(text) = staff_image_composite(&self.assets, &base, spec.text) else {
+        let Some(text) = staff_image_composite(&self.assets, &base, &text_name) else {
             self.status = format!("Staff-roll text metadata or assets not found for {character}");
             return;
         };
@@ -124,7 +131,6 @@ impl Engine {
         self.stop_all_audio();
         self.message_visible = false;
         self.dialogue = None;
-        let bgm = staff_roll_bgm(self.assets.config(), spec).to_owned();
         let duration = staff_roll_duration(&self.assets, &bgm)
             .unwrap_or(240.0)
             .max(1.0);
@@ -489,8 +495,11 @@ impl Engine {
         if self.sounds.contains_key(&key) {
             return;
         }
-        if let Ok(sound) = load_sound_from_bytes(bytes).await {
-            self.sounds.insert(key, sound);
+        match load_sound_from_bytes(bytes).await {
+            Ok(sound) => {
+                self.sounds.insert(key, sound);
+            }
+            Err(error) => eprintln!("[load error] failed to decode sound {key}: {error}"),
         }
     }
 
@@ -503,11 +512,29 @@ impl Engine {
                 && let Ok(bytes) = self.assets.read(candidate)
             {
                 // quad-snd resamples non-44.1 kHz audio with nearest-neighbour
-                // interpolation. These assets are 48 kHz, so prepare a 44.1 kHz
-                // WAV ourselves to avoid audible quantisation/aliasing distortion.
-                let prepared = prepare_sound_for_quad_snd(&bytes).unwrap_or(bytes);
-                if let Ok(sound) = load_sound_from_bytes(&prepared).await {
-                    self.sounds.insert(candidate.clone(), sound);
+                // interpolation. These assets are 48 kHz, so prefer a prepared
+                // 44.1 kHz WAV. Fall back to the original stream because audio
+                // backends differ in which in-memory formats they accept.
+                let sound = if let Some(prepared) = prepare_sound_for_quad_snd(&bytes) {
+                    match load_sound_from_bytes(&prepared).await {
+                        Ok(sound) => Ok(sound),
+                        Err(prepared_error) => {
+                            eprintln!(
+                                "[load error] failed to decode prepared sound {candidate}: {prepared_error}"
+                            );
+                            load_sound_from_bytes(&bytes).await
+                        }
+                    }
+                } else {
+                    load_sound_from_bytes(&bytes).await
+                };
+                match sound {
+                    Ok(sound) => {
+                        self.sounds.insert(candidate.clone(), sound);
+                    }
+                    Err(error) => {
+                        eprintln!("[load error] failed to decode sound {candidate}: {error}");
+                    }
                 }
             }
             if self.sounds.contains_key(candidate) {

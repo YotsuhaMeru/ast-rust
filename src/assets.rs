@@ -40,12 +40,14 @@ pub enum AssetReadJob {
 
 impl AssetReadJob {
     pub fn read(self) -> Result<Vec<u8>> {
-        match self {
+        let result = match self {
             Self::File(path) => {
                 fs::read(&path).with_context(|| format!("failed to read asset {}", path.display()))
             }
             Self::Archive(job) => job.read(),
-        }
+        };
+        log_load_error("asset preload", &result);
+        result
     }
 }
 
@@ -95,6 +97,7 @@ impl AssetSource {
         }));
         const TABLE_PATH: &str = "system/table/list_windows.tbl";
         const JAPANESE_TABLE_PATH: &str = "system/table/list_windows_ja.tbl";
+        const LEGACY_STAFF_PATH: &str = "system/extend/staff.lua";
         if source.contains(TABLE_PATH) {
             let table = source.read_string(TABLE_PATH)?;
             let mut config = GameConfig::from_table_source(&table, TABLE_PATH)?;
@@ -102,9 +105,25 @@ impl AssetSource {
                 let language_table = source.read_string(JAPANESE_TABLE_PATH)?;
                 config.apply_language_table_source(&language_table, JAPANESE_TABLE_PATH, "ja")?;
             }
+            if source.contains(LEGACY_STAFF_PATH) {
+                let staff_extension = source.read_string(LEGACY_STAFF_PATH)?;
+                config.apply_staff_extension_source(&staff_extension, LEGACY_STAFF_PATH)?;
+            }
             Rc::get_mut(&mut source.0)
                 .expect("new asset source must be uniquely owned")
                 .config = config;
+        }
+        if source.0.config.game_title.is_empty()
+            && let Some(game_name) = source
+                .0
+                .external_root
+                .file_name()
+                .and_then(|name| name.to_str())
+        {
+            Rc::get_mut(&mut source.0)
+                .expect("new asset source must be uniquely owned")
+                .config
+                .game_title = game_name.to_owned();
         }
         Ok(source)
     }
@@ -117,7 +136,7 @@ impl AssetSource {
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
-        match &self.0.kind {
+        let result = match &self.0.kind {
             AssetSourceKind::Directory(root) => {
                 let physical = root.join(native_path(path));
                 fs::read(&physical)
@@ -129,33 +148,43 @@ impl AssetSource {
                 let key = normalize_str(path);
                 let entry = entries
                     .get(&key)
-                    .with_context(|| format!("asset was not found in PFS archives: {path}"))?;
-                archives[entry.archive]
-                    .borrow_mut()
-                    .read_entry(&entry.entry)
-                    .with_context(|| format!("failed to read PFS asset {path}"))
+                    .with_context(|| format!("asset was not found in PFS archives: {path}"));
+                match entry {
+                    Ok(entry) => archives[entry.archive]
+                        .borrow_mut()
+                        .read_entry(&entry.entry)
+                        .with_context(|| format!("failed to read PFS asset {path}")),
+                    Err(error) => Err(error),
+                }
             }
-        }
+        };
+        log_load_error("asset", &result);
+        result
     }
 
     pub fn read_job(&self, path: &str) -> Result<AssetReadJob> {
-        match &self.0.kind {
+        let result = match &self.0.kind {
             AssetSourceKind::Directory(root) => {
                 let physical = root.join(native_path(path));
-                anyhow::ensure!(physical.is_file(), "asset was not found: {path}");
-                Ok(AssetReadJob::File(physical))
+                if physical.is_file() {
+                    Ok(AssetReadJob::File(physical))
+                } else {
+                    Err(anyhow::anyhow!("asset was not found: {path}"))
+                }
             }
             AssetSourceKind::Archives {
                 archives, entries, ..
-            } => {
-                let entry = entries
-                    .get(&normalize_str(path))
-                    .with_context(|| format!("asset was not found in PFS archives: {path}"))?;
-                Ok(AssetReadJob::Archive(
+            } => match entries.get(&normalize_str(path)) {
+                Some(entry) => Ok(AssetReadJob::Archive(
                     archives[entry.archive].borrow().read_job(&entry.entry),
-                ))
-            }
-        }
+                )),
+                None => Err(anyhow::anyhow!(
+                    "asset was not found in PFS archives: {path}"
+                )),
+            },
+        };
+        log_load_error("asset preload request", &result);
+        result
     }
 
     pub fn read_string(&self, path: &str) -> Result<String> {
@@ -187,10 +216,13 @@ impl AssetSource {
         };
         let extension = self.0.config.script_extension.to_ascii_lowercase();
         let brand_script = self.0.config.brand_script_name().to_ascii_lowercase();
+        let pack_script = format!("pack{extension}");
         scripts.retain(|name| {
-            name.to_ascii_lowercase().ends_with(&extension)
-                && !name.starts_with("scene_")
-                && name.to_ascii_lowercase() != brand_script
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(&extension)
+                && !lower.starts_with("scene_")
+                && lower != brand_script
+                && lower != pack_script
         });
         scripts.sort();
         scripts.dedup();
@@ -217,6 +249,12 @@ impl AssetSource {
                 format!("PFS archive set ({} files)", archives.len())
             }
         }
+    }
+}
+
+fn log_load_error<T>(operation: &str, result: &Result<T>) {
+    if let Err(error) = result {
+        eprintln!("[load error] {operation}: {error:#}");
     }
 }
 
@@ -307,6 +345,26 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
     #[test]
+    fn opens_totsu_development_assets_with_lua_long_strings() {
+        let root = Path::new("dev/unpacked_assets_totsu");
+        if !root.is_dir() {
+            return;
+        }
+
+        let assets = AssetSource::open(root).unwrap();
+        let scripts = assets.list_scripts().unwrap();
+
+        assert_eq!(assets.config().game_title, "unpacked_assets_totsu");
+        assert_eq!(assets.config().message_name_mode, "img");
+        assert!(
+            !scripts
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case("pack.ast"))
+        );
+        assert!(scripts.iter().any(|name| name.ends_with(".ast")));
+    }
+
+    #[test]
     fn uses_explicit_external_root_for_loose_files_and_saves() {
         let directory = std::env::temp_dir().join(format!(
             "artemis-external-root-test-{}-{:?}",
@@ -322,6 +380,7 @@ mod tests {
         let assets =
             AssetSource::open_with_external_root(&assets_root, external_root.clone()).unwrap();
 
+        assert_eq!(assets.config().game_title, "sample");
         assert_eq!(assets.save_path(), external_root.join("rust_savedata.json"));
         assert_eq!(
             assets.external_path("movie/mb/opening.mp4"),

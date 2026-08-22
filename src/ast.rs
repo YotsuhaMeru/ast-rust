@@ -90,32 +90,52 @@ impl Script {
 
     pub fn from_table(root: &Table) -> Result<Self> {
         let mut script = Self::default();
-        for value in &root.array {
-            let Value::Table(block_table) = value else {
-                continue;
-            };
-            let mut block = Block {
-                language_key: block_table.string("lang").map(str::to_owned),
-                ..Block::default()
-            };
-            for value in &block_table.array {
-                if let Some(command) = Command::from_value(value) {
-                    block.commands.push(command);
+        let named_blocks = root
+            .fields
+            .iter()
+            .filter(|(name, value)| name.starts_with("block_") && matches!(value, Value::Table(_)))
+            .collect::<Vec<_>>();
+        let mut block_names = HashMap::new();
+
+        if root.array.is_empty() && !named_blocks.is_empty() {
+            for (index, (name, value)) in named_blocks.into_iter().enumerate() {
+                let Value::Table(block_table) = value else {
+                    unreachable!("named blocks were filtered to tables");
+                };
+                block_names.insert(name.as_str(), index);
+                script.blocks.push(Block::from_table(block_table));
+                if let Some(text) = block_table.get("text")
+                    && let Some(dialogue) = Dialogue::from_value(text)
+                {
+                    script.dialogue.insert(index + 1, dialogue);
+                }
+                if let Some(choices) = block_table
+                    .get("text")
+                    .and_then(choice_text_from_value)
+                    .or_else(|| choice_text_from_value(value))
+                {
+                    script.choices.insert(index + 1, choices);
                 }
             }
-            script.blocks.push(block);
-        }
-
-        if let Some(text_table) = root.table("text") {
-            for (index, value) in &text_table.indices {
-                if *index <= 0 {
+        } else {
+            for value in &root.array {
+                let Value::Table(block_table) = value else {
                     continue;
-                }
-                if let Some(dialogue) = Dialogue::from_value(value) {
-                    script.dialogue.insert(*index as usize, dialogue);
-                }
-                if let Some(choices) = choice_text_from_value(value) {
-                    script.choices.insert(*index as usize, choices);
+                };
+                script.blocks.push(Block::from_table(block_table));
+            }
+
+            if let Some(text_table) = root.table("text") {
+                for (index, value) in &text_table.indices {
+                    if *index <= 0 {
+                        continue;
+                    }
+                    if let Some(dialogue) = Dialogue::from_value(value) {
+                        script.dialogue.insert(*index as usize, dialogue);
+                    }
+                    if let Some(choices) = choice_text_from_value(value) {
+                        script.choices.insert(*index as usize, choices);
+                    }
                 }
             }
         }
@@ -125,7 +145,12 @@ impl Script {
                 let Value::Table(position) = value else {
                     continue;
                 };
-                let block = position.integer("block").unwrap_or(1).max(1) as usize - 1;
+                let block = match position.get("block") {
+                    Some(Value::String(name) | Value::Identifier(name)) => {
+                        block_names.get(name.as_str()).copied().unwrap_or_default()
+                    }
+                    _ => position.integer("block").unwrap_or(1).max(1) as usize - 1,
+                };
                 let command = position.integer("label").unwrap_or(1).max(1) as usize - 1;
                 script
                     .labels
@@ -156,6 +181,15 @@ impl Script {
             .and_then(|key| text_index_for_key(Some(key)))
             .unwrap_or(block_index + 1);
         self.choices.get(&text_index).map(Vec::as_slice)
+    }
+}
+
+impl Block {
+    fn from_table(table: &Table) -> Self {
+        Self {
+            commands: table.array.iter().filter_map(Command::from_value).collect(),
+            language_key: table.string("lang").map(str::to_owned),
+        }
     }
 }
 
@@ -239,14 +273,31 @@ impl Dialogue {
         let Value::Table(table) = value else {
             return None;
         };
+        fn speaker_from_name(name: &Table) -> Option<&str> {
+            name.string("name").or_else(|| {
+                name.array.first().and_then(|value| match value {
+                    Value::String(value) | Value::Identifier(value) => Some(value.as_str()),
+                    _ => None,
+                })
+            })
+        }
         let speaker = table
             .table("name")
+            .and_then(speaker_from_name)
             .or_else(|| {
-                table
-                    .table("ja")
-                    .and_then(|language| language.table("name"))
+                let language = table.table("ja")?;
+                language
+                    .table("name")
+                    .and_then(speaker_from_name)
+                    .or_else(|| {
+                        language.array.first().and_then(|value| match value {
+                            Value::Table(dialogue) => {
+                                dialogue.table("name").and_then(speaker_from_name)
+                            }
+                            _ => None,
+                        })
+                    })
             })
-            .and_then(|name| name.string("name"))
             .unwrap_or_default()
             .to_owned();
         let (text, ruby, font_spans) = table.table("ja").map(dialogue_text).unwrap_or_default();
@@ -318,11 +369,19 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
                         output.push('\n');
                         *character_count += 1;
                     }
-                    Some("ruby") => {
+                    Some("ruby" | "txruby") => {
                         if let Some(reading) = table.string("text") {
                             *open_ruby = Some(OpenRuby {
                                 start: *character_count,
                                 reading: reading.to_owned(),
+                            });
+                        } else if let Some(open) = open_ruby.take()
+                            && open.start < *character_count
+                        {
+                            ruby.push(Ruby {
+                                start: open.start,
+                                end: *character_count,
+                                reading: open.reading,
                             });
                         }
                     }
@@ -453,6 +512,23 @@ mod tests {
     }
 
     #[test]
+    fn converts_version_two_named_blocks_and_embedded_dialogue() {
+        let root = parse_document(
+            r#"astver=2.0 ast={block_00000={{"bg",file="room"},{"text"},text={vo={{"vo",file="line01",ch="heroine"}},ja={{name={"妃愛"},"台詞",{"rt2"}}}},linknext="block_00001"},block_00001={{"sceneend"}},label={top={block="block_00000",label=1}}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+
+        assert_eq!(script.blocks.len(), 2);
+        assert_eq!(script.blocks[0].commands[0].name, "bg");
+        let line = script.dialogue_for_block(0).unwrap();
+        assert_eq!(line.speaker, "妃愛");
+        assert_eq!(line.text, "台詞\n");
+        assert_eq!(line.voice_file.as_deref(), Some("line01"));
+        assert_eq!(script.labels["top"].block, 0);
+    }
+
+    #[test]
     fn explicit_language_key_takes_priority_over_block_position() {
         let root = parse_document(
             r#"ast={{{"text"},lang="lang_00001"},text={[1]={ja={{"位置"}}},[2]={ja={{"言語キー"}}}},label={}}"#,
@@ -461,6 +537,26 @@ mod tests {
         let script = Script::from_table(&root).unwrap();
 
         assert_eq!(script.dialogue_for_block(0).unwrap().text, "言語キー");
+    }
+
+    #[test]
+    fn converts_seleob_txruby_pairs_without_rendering_command_names() {
+        let root = parse_document(
+            r#"ast={block_00000={{"text"},text={ja={{"説明だけじゃなく",{"txruby",text="首を傾げる"},"完璧",{"txruby"},"な機械に"}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+        let line = script.dialogue_for_block(0).unwrap();
+
+        assert_eq!(line.text, "説明だけじゃなく完璧な機械に");
+        assert_eq!(
+            line.ruby,
+            vec![Ruby {
+                start: 8,
+                end: 10,
+                reading: "首を傾げる".to_owned(),
+            }]
+        );
     }
 
     #[test]
@@ -560,6 +656,20 @@ mod tests {
     }
 
     #[test]
+    fn extracts_choice_captions_stored_directly_in_named_seleob_block() {
+        let root = parse_document(
+            r#"ast={block_00000={{"select",file="route_a",text="select"},{"select",file="route_b",text="select"},{"select",name="sample",mode="sys"},{"text"},select={ja={"相談する","姿を現す"}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+
+        assert_eq!(
+            script.choices_for_block(0),
+            Some(["相談する".to_owned(), "姿を現す".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
     fn extracts_choice_captions_from_supplied_common_route() {
         let archive = Path::new("root.pfs");
         if !archive.is_file() {
@@ -614,6 +724,8 @@ mod tests {
         for (game, directory) in [
             ("hamidashi", "dev/unpacked_assets_hamidashi/script"),
             ("raspberry", "dev/unpacked_assets_raspberry/script"),
+            ("seleob", "dev/unpacked_assets_seleob/script"),
+            ("totsu", "dev/unpacked_assets_totsu/script"),
         ] {
             let directory = Path::new(directory);
             if !directory.is_dir() {
@@ -627,6 +739,12 @@ mod tests {
                 if !path
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("ast"))
+                {
+                    continue;
+                }
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pack.ast"))
                 {
                     continue;
                 }

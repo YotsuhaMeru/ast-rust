@@ -32,11 +32,26 @@ impl Default for Settings {
 
 impl Settings {
     pub(super) fn load(path: &Path) -> Self {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(Self::sanitized)
-            .unwrap_or_default()
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!(
+                    "[load error] failed to read settings {}: {error}",
+                    path.display()
+                );
+                return Self::default();
+            }
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(settings) => settings.sanitized(),
+            Err(error) => {
+                eprintln!(
+                    "[load error] failed to parse settings {}: {error}",
+                    path.display()
+                );
+                Self::default()
+            }
+        }
     }
 
     pub(super) fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -61,6 +76,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+    use std::fs;
 
     #[test]
     fn sanitizes_out_of_range_values() {
@@ -78,5 +94,24 @@ mod tests {
         assert_eq!(settings.text_characters_per_second, 5.0);
         assert_eq!(settings.auto_no_voice_wait, 10.0);
         assert_eq!(settings.finish01, 2);
+    }
+
+    #[test]
+    fn missing_or_invalid_settings_fall_back_to_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "artemis-invalid-settings-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_file(&path);
+
+        let missing = Settings::load(&path);
+        assert_eq!(missing.bgm_volume, Settings::default().bgm_volume);
+
+        fs::write(&path, b"not valid JSON").unwrap();
+        let invalid = Settings::load(&path);
+        assert_eq!(invalid.bgm_volume, Settings::default().bgm_volume);
+
+        fs::remove_file(path).unwrap();
     }
 }
