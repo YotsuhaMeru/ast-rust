@@ -1,11 +1,7 @@
 use super::*;
 
-pub(super) fn normalize_script_name(name: &str) -> String {
-    if name.to_ascii_lowercase().ends_with(".ast") {
-        name.to_owned()
-    } else {
-        format!("{name}.ast")
-    }
+pub(super) fn normalize_script_name(assets: &AssetSource, name: &str) -> String {
+    assets.config().script_name(name)
 }
 
 pub(super) fn settings_path(assets: &AssetSource) -> PathBuf {
@@ -13,7 +9,7 @@ pub(super) fn settings_path(assets: &AssetSource) -> PathBuf {
 }
 
 pub(super) fn load_script(assets: &AssetSource, name: &str) -> Result<Script> {
-    let path = format!("script/{name}");
+    let path = assets.config().script_asset(name);
     let source = assets.read_string(&path)?;
     Script::load_source(&source, &path)
 }

@@ -1,4 +1,7 @@
-use crate::{assets::AssetSource, ast::Script};
+use crate::{
+    assets::AssetSource,
+    ast::{RASPBERRY_MAP_ROUTES, Script},
+};
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -28,17 +31,30 @@ impl FlowGraph {
     pub fn load(assets: &AssetSource, script_names: &[String]) -> Result<Self> {
         let mut scripts = Vec::with_capacity(script_names.len());
         for name in script_names {
-            let path = format!("script/{name}");
+            let path = assets.config().script_asset(name);
             let source = assets
                 .read_string(&path)
                 .with_context(|| format!("failed to scan flowchart script {path}"))?;
             let script = Script::load_source(&source, &path)?;
             scripts.push((name.clone(), script));
         }
-        Ok(Self::from_scripts(scripts))
+        Ok(Self::from_scripts_with_layout(
+            scripts,
+            &assets.config().script_extension,
+            &assets.config().start_script_name(),
+        ))
     }
 
+    #[cfg(test)]
     fn from_scripts(scripts: Vec<(String, Script)>) -> Self {
+        Self::from_scripts_with_layout(scripts, ".ast", "gamestart.ast")
+    }
+
+    fn from_scripts_with_layout(
+        scripts: Vec<(String, Script)>,
+        script_extension: &str,
+        start_script: &str,
+    ) -> Self {
         let mut nodes = scripts
             .iter()
             .map(|(name, script)| FlowNode {
@@ -50,7 +66,7 @@ impl FlowGraph {
         let indices = nodes
             .iter()
             .enumerate()
-            .map(|(index, node)| (normalize_name(&node.script), index))
+            .map(|(index, node)| (normalize_name(&node.script, script_extension), index))
             .collect::<HashMap<_, _>>();
         let choice_meanings = collect_choice_meanings(&scripts);
         let mut edges = Vec::new();
@@ -62,7 +78,30 @@ impl FlowGraph {
                 let mut choice_number = 0usize;
                 let mut preceding_conditional_jump = false;
                 for command in &block.commands {
-                    if command.name == "select" && command.string("text") == Some("select") {
+                    if command.is_external_map_select() {
+                        for route in RASPBERRY_MAP_ROUTES {
+                            for (stage, file) in route.scripts.iter().enumerate() {
+                                let Some(&to) =
+                                    indices.get(&normalize_name(file, script_extension))
+                                else {
+                                    continue;
+                                };
+                                let label =
+                                    Some(format!("{} マップ{}回目", route.caption, stage + 1));
+                                if seen.insert((from, to, label.clone(), true, false)) {
+                                    edges.push(FlowEdge {
+                                        from,
+                                        to,
+                                        label,
+                                        conditional: true,
+                                        fallback: false,
+                                    });
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if command.is_choice_option() {
                         choice_number += 1;
                     }
                     if !matches!(
@@ -74,12 +113,12 @@ impl FlowGraph {
                     let Some(file) = command.string("file") else {
                         continue;
                     };
-                    let Some(&to) = indices.get(&normalize_name(file)) else {
+                    let Some(&to) = indices.get(&normalize_name(file, script_extension)) else {
                         continue;
                     };
                     let condition = command.string("cond");
                     let direct_choice = (command.name == "select")
-                        .then(|| choice_caption(script, block, choice_number))
+                        .then(|| choice_caption(script, block_index, choice_number))
                         .flatten();
                     let label = condition
                         .map(|condition| explain_condition(condition, &choice_meanings))
@@ -106,18 +145,25 @@ impl FlowGraph {
             }
         }
 
-        assign_depths(&mut nodes, &edges);
+        assign_depths(&mut nodes, &edges, script_extension, start_script);
         Self { nodes, edges }
     }
 }
 
-fn normalize_name(name: &str) -> String {
+fn normalize_name(name: &str, extension: &str) -> String {
     let name = name.replace('\\', "/");
     let name = name.rsplit('/').next().unwrap_or(&name);
-    if name.to_ascii_lowercase().ends_with(".ast") {
+    if name
+        .to_ascii_lowercase()
+        .ends_with(&extension.to_ascii_lowercase())
+    {
         name.to_ascii_lowercase()
     } else {
-        format!("{}.ast", name.to_ascii_lowercase())
+        format!(
+            "{}{}",
+            name.to_ascii_lowercase(),
+            extension.to_ascii_lowercase()
+        )
     }
 }
 
@@ -145,19 +191,19 @@ fn edge_label(command: &str, choice_number: usize) -> Option<String> {
     }
 }
 
-fn choice_caption(script: &Script, block: &crate::ast::Block, number: usize) -> Option<String> {
+fn choice_caption(script: &Script, block_index: usize, number: usize) -> Option<String> {
     script
-        .choices_for_key(block.language_key.as_deref())
+        .choices_for_block(block_index)
         .and_then(|choices| choices.get(number.checked_sub(1)?))
         .cloned()
 }
 
 fn branch_labels(script_name: &str, script: &Script) -> HashMap<usize, String> {
     let mut labels = HashMap::new();
-    for block in &script.blocks {
+    for (block_index, block) in script.blocks.iter().enumerate() {
         let mut number = 0usize;
         for command in &block.commands {
-            if command.name != "select" || command.string("text") != Some("select") {
+            if !command.is_choice_option() {
                 continue;
             }
             number += 1;
@@ -167,8 +213,8 @@ fn branch_labels(script_name: &str, script: &Script) -> HashMap<usize, String> {
             let Some(position) = script.labels.get(label) else {
                 continue;
             };
-            let caption =
-                choice_caption(script, block, number).unwrap_or_else(|| format!("選択肢 {number}"));
+            let caption = choice_caption(script, block_index, number)
+                .unwrap_or_else(|| format!("選択肢 {number}"));
             labels.insert(position.block, format!("{script_name}「{caption}」"));
         }
     }
@@ -178,10 +224,10 @@ fn branch_labels(script_name: &str, script: &Script) -> HashMap<usize, String> {
 fn collect_choice_meanings(scripts: &[(String, Script)]) -> HashMap<String, String> {
     let mut meanings = HashMap::new();
     for (script_name, script) in scripts {
-        for block in &script.blocks {
+        for (block_index, block) in script.blocks.iter().enumerate() {
             let mut number = 0usize;
             for command in &block.commands {
-                if command.name != "select" || command.string("text") != Some("select") {
+                if !command.is_choice_option() {
                     continue;
                 }
                 number += 1;
@@ -191,7 +237,7 @@ fn collect_choice_meanings(scripts: &[(String, Script)]) -> HashMap<String, Stri
                 let Some((flag, value)) = assignment(expression) else {
                     continue;
                 };
-                let caption = choice_caption(script, block, number)
+                let caption = choice_caption(script, block_index, number)
                     .unwrap_or_else(|| format!("選択肢 {number}"));
                 meanings.insert(
                     format!("{flag}=={value}"),
@@ -224,13 +270,19 @@ fn explain_condition(condition: &str, meanings: &HashMap<String, String>) -> Str
     }
 }
 
-fn assign_depths(nodes: &mut [FlowNode], edges: &[FlowEdge]) {
+fn assign_depths(
+    nodes: &mut [FlowNode],
+    edges: &[FlowEdge],
+    script_extension: &str,
+    start_script: &str,
+) {
     if nodes.is_empty() {
         return;
     }
+    let start_script = normalize_name(start_script, script_extension);
     let root = nodes
         .iter()
-        .position(|node| normalize_name(&node.script) == "gamestart.ast")
+        .position(|node| normalize_name(&node.script, script_extension) == start_script)
         .unwrap_or(0);
     nodes[root].depth = 0;
     let mut queue = VecDeque::from([root]);
@@ -292,6 +344,47 @@ mod tests {
                 && edge.label.as_deref() == Some("選択肢 1")
                 && edge.conditional
         }));
+    }
+
+    #[test]
+    fn connects_raspberry_external_map_to_all_native_route_stages() {
+        let mut scripts = vec![(
+            "オープニング続き.ast".to_owned(),
+            script(r#"ast={{{"select",mode="ex",func="map"}}}"#),
+        )];
+        for route in RASPBERRY_MAP_ROUTES {
+            for file in route.scripts {
+                scripts.push((format!("{file}.ast"), script(r#"ast={{{"return"}}}"#)));
+            }
+        }
+
+        let graph = FlowGraph::from_scripts(scripts);
+
+        assert_eq!(graph.edges.len(), 12);
+        assert!(graph.edges.iter().any(|edge| {
+            graph.nodes[edge.from].script == "オープニング続き.ast"
+                && graph.nodes[edge.to].script == "瑠莉-01.ast"
+                && edge.label.as_deref() == Some("瑠莉 マップ1回目")
+                && edge.conditional
+        }));
+        assert!(graph.edges.iter().any(|edge| {
+            graph.nodes[edge.to].script == "みなと-04.ast"
+                && edge.label.as_deref() == Some("みなと マップ3回目")
+        }));
+    }
+
+    #[test]
+    fn does_not_treat_hamidashi_choices_as_external_maps() {
+        let graph = FlowGraph::from_scripts(vec![
+            (
+                "gamestart.ast".to_owned(),
+                script(r#"ast={{{"select",file="route",text="select"}}}"#),
+            ),
+            ("route.ast".to_owned(), script(r#"ast={{{"return"}}}"#)),
+        ]);
+
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].label.as_deref(), Some("選択肢 1"));
     }
 
     #[test]

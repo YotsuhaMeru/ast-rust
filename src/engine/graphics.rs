@@ -56,45 +56,59 @@ pub(super) fn stage_camera() -> Camera2D {
     }
 }
 
-pub(super) fn image_base_path(tag_path: &str) -> String {
+pub(super) fn image_base_path(config: &crate::config::GameConfig, tag_path: &str) -> String {
     let logical = tag_path
         .replace('\\', "/")
         .trim_matches('/')
         .trim_start_matches(':')
         .to_owned();
-    if logical.starts_with("image/") {
+    if logical.starts_with("image/") || logical.starts_with("system/") {
         return logical;
     }
     let (alias, suffix) = logical
         .split_once('/')
         .map_or((logical.as_str(), ""), |(alias, suffix)| (alias, suffix));
-    let directory = match alias {
-        "ani" => "anime",
-        "fa" => "fg",
-        "fgf" => "sys",
-        "hev" => "evmask",
-        _ => alias,
-    };
-    if suffix.is_empty() {
-        format!("image/{directory}")
-    } else {
-        format!("image/{directory}/{suffix}")
-    }
+    crate::config::join(&config.image_directory(alias), suffix)
 }
 
-pub(super) fn image_candidates(file: &str, tag_path: &str) -> Vec<String> {
+pub(super) fn image_candidates(
+    config: &crate::config::GameConfig,
+    file: &str,
+    tag_path: &str,
+) -> Vec<String> {
     let file = file.replace('\\', "/");
-    let file = file.strip_suffix(".png").unwrap_or(&file);
+    let file = file.strip_suffix(&config.image_extension).unwrap_or(&file);
     let file = file.trim_start_matches('/').trim_start_matches(':');
-    let base = image_base_path(tag_path);
-    let mut candidates = vec![format!("{base}/{file}.png")];
+    let base = image_base_path(config, tag_path);
+    let mut candidates = vec![format!("{base}/{file}{}", config.image_extension)];
+
+    // Some games map :fa to a dedicated face directory. Their scripts retain
+    // the conventional trailing /fa/ component even though the physical
+    // layout stores each character's portrait files directly below its name.
+    // Keep the exact script path first for games that share :fa with :fg.
+    let logical_path = tag_path.replace('\\', "/");
+    let logical_path = logical_path.trim_matches('/').trim_start_matches(':');
+    if let Some(character_path) = logical_path
+        .strip_prefix("fa/")
+        .and_then(|path| path.strip_suffix("/fa"))
+    {
+        let fallback_base = crate::config::join(&config.image_directory("fa"), character_path);
+        let fallback = format!("{fallback_base}/{file}{}", config.image_extension);
+        if !candidates.contains(&fallback) {
+            candidates.push(fallback);
+        }
+    }
 
     // Some AST commands provide a path relative to the image root (or include
-    // the image prefix) even when a tag path is also present.
+    // a physical asset prefix) even when a tag path is also present.
     let root_candidate = if file.starts_with("image/") || file.starts_with("system/") {
-        format!("{file}.png")
+        format!("{file}{}", config.image_extension)
     } else {
-        format!("image/{file}.png")
+        format!(
+            "{}{}",
+            crate::config::join(&config.image_path, file),
+            config.image_extension
+        )
     };
     if !candidates.contains(&root_candidate) {
         candidates.push(root_candidate);
@@ -102,11 +116,15 @@ pub(super) fn image_candidates(file: &str, tag_path: &str) -> Vec<String> {
     candidates
 }
 
-pub(super) fn image_animation_descriptor(file: &str, tag_path: &str) -> String {
+pub(super) fn image_animation_descriptor(
+    config: &crate::config::GameConfig,
+    file: &str,
+    tag_path: &str,
+) -> String {
     let file = file.replace('\\', "/");
     let file = file.strip_suffix(".ipt").unwrap_or(&file);
     let file = file.trim_start_matches('/').trim_start_matches(':');
-    format!("{}/{file}.ipt", image_base_path(tag_path))
+    format!("{}/{file}.ipt", image_base_path(config, tag_path))
 }
 
 pub(super) fn parse_image_animation(source: &str) -> Option<ImageAnimation> {
@@ -140,6 +158,36 @@ pub(super) fn parse_image_animation(source: &str) -> Option<ImageAnimation> {
     Some(ImageAnimation {
         frames,
         frame_seconds: base.number("time").unwrap_or(100.0).max(1.0) / 1000.0,
+    })
+}
+
+pub(super) fn parse_image_composite(source: &str) -> Option<ImageComposite> {
+    let table = crate::parser::parse_document(source).ok()?;
+    if table.string("mode") != Some("cut") {
+        return None;
+    }
+    let base = table.table("base")?;
+    let pieces = table
+        .array
+        .iter()
+        .filter_map(|value| match value {
+            crate::parser::Value::Table(piece) => Some(ImageCompositePiece {
+                file: piece.string("file")?.to_owned(),
+                x: piece.number("x").unwrap_or(0.0) as f32,
+                y: piece.number("y").unwrap_or(0.0) as f32,
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if pieces.is_empty() {
+        return None;
+    }
+    Some(ImageComposite {
+        base_x: base.number("x").unwrap_or(0.0) as f32,
+        base_y: base.number("y").unwrap_or(0.0) as f32,
+        anchor_x: base.number("ax").unwrap_or(640.0) as f32,
+        anchor_y: base.number("ay").unwrap_or(360.0) as f32,
+        pieces,
     })
 }
 

@@ -36,6 +36,9 @@ impl Engine {
         if let Some(background) = &self.background {
             keys.insert(background.clone());
         }
+        if let Some(layer) = &self.base_background_layer {
+            self.collect_background_layer_image_keys(layer, keys);
+        }
         for layer in &self.background_layers {
             self.collect_background_layer_image_keys(layer, keys);
         }
@@ -55,6 +58,9 @@ impl Engine {
             if let Some(background) = &transition.source.background {
                 keys.insert(background.clone());
             }
+            if let Some(layer) = &transition.source.base_background_layer {
+                self.collect_background_layer_image_keys(layer, keys);
+            }
             for layer in &transition.source.background_layers {
                 self.collect_background_layer_image_keys(layer, keys);
             }
@@ -72,7 +78,13 @@ impl Engine {
         layer: &ImageLayer,
         keys: &mut HashSet<String>,
     ) {
-        if layer.animation_frames.is_empty() {
+        if !layer.composite_pieces.is_empty() {
+            for piece in &layer.composite_pieces {
+                if let Some(key) = self.resolve_image(&piece.file, &layer.path) {
+                    keys.insert(key);
+                }
+            }
+        } else if layer.animation_frames.is_empty() {
             if let Some(key) = self.resolve_image(&layer.file, &layer.path) {
                 keys.insert(key);
             }
@@ -201,7 +213,7 @@ impl Engine {
     }
 
     pub(super) fn resolve_image(&self, file: &str, tag_path: &str) -> Option<String> {
-        image_candidates(file, tag_path)
+        image_candidates(self.assets.config(), file, tag_path)
             .into_iter()
             .find(|candidate| self.assets.contains(candidate))
     }
@@ -211,9 +223,19 @@ impl Engine {
         file: &str,
         tag_path: &str,
     ) -> Option<ImageAnimation> {
-        let descriptor = image_animation_descriptor(file, tag_path);
+        let descriptor = image_animation_descriptor(self.assets.config(), file, tag_path);
         let source = self.assets.read_string(&descriptor).ok()?;
         parse_image_animation(&source)
+    }
+
+    pub(super) fn resolve_image_composite(
+        &self,
+        file: &str,
+        tag_path: &str,
+    ) -> Option<ImageComposite> {
+        let descriptor = image_animation_descriptor(self.assets.config(), file, tag_path);
+        let source = self.assets.read_string(&descriptor).ok()?;
+        parse_image_composite(&source)
     }
 
     pub(super) fn preload_texture(&mut self, key: &str) {
@@ -276,6 +298,22 @@ impl Engine {
             .flatten()
             .unwrap_or(Vec2::ZERO)
     }
+
+    pub(super) fn foreground_image_position(
+        &mut self,
+        group: &str,
+        body: &str,
+        file: &str,
+        key: &str,
+    ) -> Vec2 {
+        let position = (!group.is_empty())
+            .then(|| self.assets.config().foreground_position(group, file))
+            .flatten()
+            .or_else(|| self.assets.config().foreground_position_for(body, file));
+        position
+            .map(|(x, y)| vec2(x, y))
+            .unwrap_or_else(|| self.image_position(key))
+    }
 }
 
 pub(super) fn prepare_preload_asset(item: PreloadItem, bytes: Vec<u8>) -> Result<PreparedAsset> {
@@ -308,63 +346,80 @@ pub(super) struct ScriptPreloadAssets {
     pub(super) sounds: Vec<String>,
 }
 
+fn add_preload_image(images: &mut HashSet<String>, assets: &AssetSource, file: &str, path: &str) {
+    for candidate in image_candidates(assets.config(), file, path) {
+        if assets.contains(&candidate) {
+            images.insert(candidate);
+            return;
+        }
+    }
+    let descriptor = image_animation_descriptor(assets.config(), file, path);
+    let Ok(source) = assets.read_string(&descriptor) else {
+        return;
+    };
+    let files = if let Some(animation) = parse_image_animation(&source) {
+        animation.frames
+    } else if let Some(composite) = parse_image_composite(&source) {
+        composite
+            .pieces
+            .into_iter()
+            .map(|piece| piece.file)
+            .collect()
+    } else {
+        return;
+    };
+    for file in files {
+        if let Some(candidate) = image_candidates(assets.config(), &file, path)
+            .into_iter()
+            .find(|candidate| assets.contains(candidate))
+        {
+            images.insert(candidate);
+        }
+    }
+}
+
 pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> ScriptPreloadAssets {
     let mut images = HashSet::new();
     let mut sounds = HashSet::new();
-
-    let mut add_image = |file: &str, path: &str| {
-        for candidate in image_candidates(file, path) {
-            if assets.contains(&candidate) {
-                images.insert(candidate);
-                return;
-            }
-        }
-        let descriptor = image_animation_descriptor(file, path);
-        let Some(animation) = assets
-            .read_string(&descriptor)
-            .ok()
-            .and_then(|source| parse_image_animation(&source))
-        else {
-            return;
-        };
-        for frame in animation.frames {
-            if let Some(candidate) = image_candidates(&frame, path)
-                .into_iter()
-                .find(|candidate| assets.contains(candidate))
-            {
-                images.insert(candidate);
-            }
-        }
-    };
 
     for block in &script.blocks {
         for command in &block.commands {
             match command.name.as_str() {
                 "bg" => {
                     if let Some(file) = command.string("file") {
-                        add_image(file, command.string("path").unwrap_or(":bg/"));
+                        add_preload_image(
+                            &mut images,
+                            assets,
+                            file,
+                            command.string("path").unwrap_or(":bg/"),
+                        );
                     }
                 }
                 "fg" => {
                     if let Some(file) = command.string("file") {
                         let path = command.string("path").unwrap_or(":fg/");
-                        add_image(file, path);
+                        add_preload_image(&mut images, assets, file, path);
                         if matches!(command.integer("mode"), Some(1 | 3)) {
                             let portrait_path = message_portrait_path(path);
-                            add_image(&message_portrait_file(file), &portrait_path);
+                            add_preload_image(
+                                &mut images,
+                                assets,
+                                &message_portrait_file(file),
+                                &portrait_path,
+                            );
                             if let Some(face) = command.string("face") {
-                                add_image(face, &portrait_path);
+                                add_preload_image(&mut images, assets, face, &portrait_path);
                             }
                         }
                         if let Some(face) = command.string("face") {
-                            add_image(face, path);
+                            add_preload_image(&mut images, assets, face, path);
                         }
                     }
                 }
                 "fgf" if command.integer("mode") != Some(-1) => {
                     let frame = command.string("frame").unwrap_or("frame_rt");
-                    add_image(frame, ":mask/");
-                    add_image(frame, ":fgf/");
+                    add_preload_image(&mut images, assets, frame, ":mask/");
+                    add_preload_image(&mut images, assets, frame, ":fgf/");
                     let file = command.string("bg").unwrap_or("frame_bg");
                     let path = command.string("bgpx").unwrap_or_else(|| {
                         if command.string("bg").is_some() {
@@ -373,11 +428,32 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                             ":fgf/"
                         }
                     });
-                    add_image(file, path);
+                    add_preload_image(&mut images, assets, file, path);
                 }
                 "trans" | "extrans" => {
                     if let Some(rule) = runtime::transition_rule_name(command) {
-                        add_image(&rule, ":rule/");
+                        add_preload_image(&mut images, assets, &rule, ":rule/");
+                    }
+                }
+                "brandlogo" => {
+                    if let Some(mode) = command.string("mode") {
+                        add_preload_image(&mut images, assets, mode, ":bg/");
+                    } else if command.integer("movie").unwrap_or(0) == 0
+                        && let Some(file) = command.string("file")
+                    {
+                        let key = assets.config().ui_asset("ja", file);
+                        if assets.contains(&key) {
+                            images.insert(key);
+                        }
+                    }
+                    if let Some(group) = command.string("sysvo") {
+                        sounds.extend(
+                            assets
+                                .config()
+                                .system_voice_assets(group)
+                                .into_iter()
+                                .filter(|key| assets.contains(key)),
+                        );
                     }
                 }
                 "bgm" => {
@@ -385,9 +461,9 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                         && let Some(file) = command.string("file")
                     {
                         for candidate in [
-                            format!("sound/bgm/{file}.ogg"),
-                            format!("sound/bgm/{file}_a.ogg"),
-                            format!("sound/bgm/{file}_b.ogg"),
+                            assets.config().sound_asset("bgm", file),
+                            assets.config().sound_asset("bgm", &format!("{file}_a")),
+                            assets.config().sound_asset("bgm", &format!("{file}_b")),
                         ] {
                             if assets.contains(&candidate) {
                                 sounds.insert(candidate);
@@ -400,8 +476,8 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                         && let Some(file) = command.string("file")
                     {
                         for candidate in [
-                            format!("sound/se/{file}.ogg"),
-                            format!("sound/bgv/{file}.ogg"),
+                            assets.config().sound_asset("se", file),
+                            assets.config().sound_asset("bgv", file),
                         ] {
                             if assets.contains(&candidate) {
                                 sounds.insert(candidate);
@@ -414,11 +490,34 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                     if command.integer("stop") != Some(1)
                         && let Some(file) = command.string("file")
                     {
-                        let mut candidates = vec![format!("sound/bgv/{file}.ogg")];
+                        let mut candidates = vec![assets.config().sound_asset("bgv", file)];
                         if let Some(character) = command.string("ch") {
-                            candidates.push(format!("sound/vo/{character}/{file}.ogg"));
+                            candidates.push(
+                                assets
+                                    .config()
+                                    .sound_asset("vo", &crate::config::join(character, file)),
+                            );
                         }
-                        candidates.push(format!("sound/vo/{file}.ogg"));
+                        candidates.push(assets.config().sound_asset("vo", file));
+                        if let Some(candidate) = candidates
+                            .into_iter()
+                            .find(|candidate| assets.contains(candidate))
+                        {
+                            sounds.insert(candidate);
+                        }
+                    }
+                }
+                "vo2" => {
+                    if let Some(file) = command.string("file") {
+                        let mut candidates = Vec::new();
+                        if let Some(character) = command.string("ch") {
+                            candidates.push(
+                                assets
+                                    .config()
+                                    .sound_asset("vo", &crate::config::join(character, file)),
+                            );
+                        }
+                        candidates.push(assets.config().sound_asset("vo", file));
                         if let Some(candidate) = candidates
                             .into_iter()
                             .find(|candidate| assets.contains(candidate))

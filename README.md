@@ -17,18 +17,20 @@ cargo build --release
 
 When no arguments are provided, the runtime discovers each `gamepfs/<game>` directory and displays its directory name in a game selection screen. After a game is selected, `gamepfs/<game>/root.pfs` and its numbered patches are loaded. Loose movies are resolved from `gamepfs/<game>/movie`.
 
-For development, if a selected game has no `root.pfs`, the runtime falls back to `dev/unpacked_assets_<game>`. The corresponding `gamepfs/<game>` directory must still exist because its name identifies the game and it remains the root for movies, settings, and save data.
+For development, if a selected game has no `root.pfs`, the runtime falls back to `dev/unpacked_assets_<game>`. For example, `gamepfs/h********` uses `dev/unpacked_assets_h********`, while `gamepfs/r********` uses `dev/unpacked_assets_r********`. The corresponding `gamepfs/<game>` directory must still exist because its name identifies the game and remains the root for movies, settings, and save data.
+
+Game-specific layout is read from `system/table/list_windows.tbl` instead of being selected by hardcoded Rust paths. This includes script names and extensions, script/image/sound/movie roots, logical image and sound aliases, language-specific UI directories, and system-voice groups. r********'s `system.ui_path` and `lang.ja` values are composed to locate Japanese UI assets.
 
 To bypass game selection and explicitly specify a PFS archive:
 
 ```powershell
-.\target\release\artemis-ast-runtime.exe ".\gamepfs\hamidashi\root.pfs"
+.\target\release\artemis-ast-runtime.exe ".\gamepfs\h********\root.pfs"
 ```
 
 To specify a scenario directly as well:
 
 ```powershell
-.\target\release\artemis-ast-runtime.exe ".\gamepfs\hamidashi\root.pfs" "**-01.ast"
+.\target\release\artemis-ast-runtime.exe ".\gamepfs\h********\root.pfs" "**-01.ast"
 ```
 
 Numbered patch files such as `root.pfs.000` are automatically detected from the same directory as the base `root.pfs`. They are overlaid in ascending numeric order. If the same logical path exists in multiple archives, the file from the patch with the highest number takes precedence. If a patch archive itself is specified as the first argument, the corresponding base PFS and all patches are automatically loaded as well.
@@ -64,12 +66,18 @@ An unpacked asset root can also be specified:
 
 Quick saves are stored as `gamepfs/<game>/rust_savedata.json` for games launched from the selector. Explicitly supplied PFS archives or unpacked directories continue to store saves beside/in the supplied source. Saves are completely independent of the original engine's save data and are not converted between formats.
 
+## r******** Compatibility
+
+r******** startup scenarios use the same AST runner and include support for the game's `brandlogo`, one-shot `keyskip`, external-link `addbtn`, `タイトル`, `vo2`, and `skipstop` commands. Brand-logo playback follows the native mode distinction: normal movies prefer the extension configured by the game table, while mode 2 prefers `.ogv`. Optional brand system voices are selected from the table's `csv.sysse` group and continue playing when the logo movie starts.
+
+Logical paths such as `:bg/`, `:fg/`, `:vo/`, `:se/`, and `:sysse/` are resolved through aliases loaded from the selected game's table. Preloading uses the same configuration and collects every candidate from randomized system-voice groups.
+
 ## Compatibility Limitations
 
 This is not a complete reproduction of the original A**\*\*** engine. It is a clean native reimplementation intended to view and progress through the unpacked main game content.
 
-- Lua expressions used by `eval` and `cond` are not evaluated at this time. For complex flag-based branches, select the desired AST directly from the launcher.
-- `fgact`, advanced transitions, masks, screen shake, camera movement, and similar effects are simplified or safely ignored.
+- The runtime evaluates numeric assignment and comparison expressions involving `f.*`, `g.*`, and read-only system-state `s.*` values. Arbitrary Lua expressions and system Lua functions are not executed. For branches requiring unsupported Lua behavior, select the desired AST directly from the launcher.
+- Some advanced presentation behavior, masks, camera movement, and game-specific UI effects are simplified or safely ignored.
 - Advanced loop information and delta composition for `.sli` files are not fully reproduced.
 - Video playback requires `ffmpeg.exe`. `ffplay.exe` is also required when audio playback is needed. Place these executables in the same directory as the runtime or somewhere on `PATH`. Video is displayed inside the game window; no auxiliary player window is shown.
 - Backlog, configuration, gallery, and the original title UI are not reproduced.
@@ -80,12 +88,13 @@ Unknown presentation commands are ignored so that they do not interrupt scenario
 
 ## Tests
 
+Use the complete project quality gate:
+
 ```powershell
-cargo test
-cargo clippy --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check && cargo test && cargo clippy --all-targets --all-features -- -D warnings && cargo build --release
 ```
 
-The test suite includes parser unit tests, dialogue conversion tests, a corpus test that parses every AST under `assets/script`, and the following PFS tests:
+The test suite includes parser and table-configuration unit tests, dialogue conversion tests, optional development-corpus tests for both h******** and r********, runtime behavior and preload tests, and the following PFS tests:
 
 - PF2/PF6/PF8 header detection and rejection of abnormal sizes
 - PF8 SHA-1 XOR and encryption phase handling across 1 MiB chunk boundaries

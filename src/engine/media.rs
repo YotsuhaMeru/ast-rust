@@ -18,16 +18,52 @@ pub(super) struct MovieDecoder {
     pub(super) frames: Receiver<Vec<u8>>,
 }
 
+#[cfg(test)]
 pub(super) fn resolve_movie_path(assets: &AssetSource, logical_name: &str) -> Option<PathBuf> {
-    let physical_name = match logical_name {
-        "op" => "omt2rs7",
-        other => other,
-    };
-    ["mp4", "ogv"]
-        .into_iter()
-        .map(|extension| format!("movie/mb/{physical_name}.{extension}"))
-        .map(|path| assets.external_path(&path))
-        .find(|path| path.is_file())
+    resolve_movie_path_with_extension(assets, logical_name, None)
+}
+
+pub(super) fn resolve_movie_path_with_extension(
+    assets: &AssetSource,
+    logical_name: &str,
+    preferred_extension: Option<&str>,
+) -> Option<PathBuf> {
+    let config = assets.config();
+    let mut names = vec![logical_name];
+    if logical_name == "op" {
+        // Hamidashi's externally converted opening uses this obfuscated physical
+        // filename. Keep it as a compatibility fallback after the logical name.
+        names.push("omt2rs7");
+    }
+    let native_extension = config.movie_extension.trim_start_matches('.');
+    let preferred_extension = preferred_extension
+        .unwrap_or_default()
+        .trim_start_matches('.');
+    let mut extensions = vec![preferred_extension, native_extension, "mp4", "ogv"];
+    extensions.retain(|extension| !extension.is_empty());
+    extensions.dedup();
+    let conversion_path = crate::config::join(&config.movie_path, "mb");
+
+    for name in names {
+        let normalized = name.replace('\\', "/");
+        let stem = normalized
+            .strip_suffix(&config.movie_extension)
+            .unwrap_or(&normalized);
+        for directory in [&config.movie_path, &conversion_path] {
+            for extension in &extensions {
+                let filename = if extension.is_empty() {
+                    stem.to_owned()
+                } else {
+                    format!("{stem}.{extension}")
+                };
+                let path = assets.external_path(&crate::config::join(directory, &filename));
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn multimedia_tool_candidates(name: &str) -> Vec<PathBuf> {
@@ -157,9 +193,8 @@ pub(super) fn staff_image_parts(
 }
 
 pub(super) fn staff_roll_duration(assets: &AssetSource, bgm: &str) -> Option<f64> {
-    let source = assets
-        .read_string(&format!("sound/bgm/{bgm}.ogg.sli"))
-        .ok()?;
+    let descriptor = format!("{}.sli", assets.config().sound_asset("bgm", bgm));
+    let source = assets.read_string(&descriptor).ok()?;
     let positions = source
         .lines()
         .filter_map(|line| line.split_once("Position=").map(|(_, tail)| tail))

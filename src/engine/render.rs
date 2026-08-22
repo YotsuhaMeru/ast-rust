@@ -11,7 +11,7 @@ uniform mat4 Projection;
 void main() {
     gl_Position = Projection * Model * vec4(position, 1.0);
     uv = texcoord;
-    color = color0;
+    color = color0 / 255.0;
 }"#;
 
 const FRAME_MASK_FRAGMENT: &str = r#"#version 100
@@ -25,8 +25,25 @@ void main() {
     gl_FragColor = vec4(source.rgb, source.a * mask);
 }"#;
 
-const TRANSITION_MASK_FRAGMENT: &str = r#"#version 100
+pub(super) const TRANSITION_MASK_VERTEX: &str = r#"#version 100
+attribute vec3 position;
+attribute vec2 texcoord;
+attribute vec4 color0;
 varying mediump vec2 uv;
+varying mediump vec2 rule_uv;
+varying lowp vec4 color;
+uniform mat4 Model;
+uniform mat4 Projection;
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1.0);
+    uv = texcoord;
+    rule_uv = position.xy / vec2(1280.0, 720.0);
+    color = color0 / 255.0;
+}"#;
+
+pub(super) const TRANSITION_MASK_FRAGMENT: &str = r#"#version 100
+varying mediump vec2 uv;
+varying mediump vec2 rule_uv;
 varying lowp vec4 color;
 uniform sampler2D Texture;
 uniform sampler2D RuleMask;
@@ -34,7 +51,7 @@ uniform mediump float Progress;
 uniform mediump float Vague;
 void main() {
     lowp vec4 destination = texture2D(Texture, uv) * color;
-    mediump float rule = texture2D(RuleMask, uv).r * 255.0;
+    mediump float rule = texture2D(RuleMask, rule_uv).r * 255.0;
     mediump float progress = clamp(Progress, 0.0, 1.0);
     mediump float threshold = progress * (255.0 + max(Vague, 0.0));
     mediump float mask = progress <= 0.0 ? 0.0 : (progress >= 1.0 ? 1.0 : (
@@ -57,27 +74,43 @@ impl Engine {
             .iter()
             .filter(|layer| (layer.level >= 5.0) == foreground)
         {
-            let file = animation_frame_at(layer, now);
-            let Some(key) = self.resolve_image(file, &layer.path) else {
-                continue;
+            let (x, y, zoom) = image_layer_transform_at(layer, now);
+            let animation_offset = self
+                .background_layer_animations
+                .iter()
+                .find(|animation| animation.id == layer.id)
+                .map(|animation| layer_animation_offset(animation, now))
+                .unwrap_or(Vec2::ZERO);
+            let origin = vec2(
+                layer.base_x + x + layer.anchor_x * (1.0 - zoom),
+                layer.base_y + y + layer.anchor_y * (1.0 - zoom),
+            ) + animation_offset;
+            let tint = Color::new(1.0, 1.0, 1.0, alpha * layer.alpha);
+            let pieces = if layer.composite_pieces.is_empty() {
+                vec![ImageCompositePiece {
+                    file: animation_frame_at(layer, now).to_owned(),
+                    x: 0.0,
+                    y: 0.0,
+                }]
+            } else {
+                layer.composite_pieces.clone()
             };
-            if let Some(texture) = self.texture(&key).await {
-                let (x, y, zoom) = image_layer_transform_at(layer, now);
-                let size = vec2(texture.width(), texture.height()) * zoom;
-                let position = vec2(
-                    layer.base_x + x + layer.anchor_x * (1.0 - zoom),
-                    layer.base_y + y + layer.anchor_y * (1.0 - zoom),
-                );
-                draw_texture_ex(
-                    &texture,
-                    position.x,
-                    position.y,
-                    Color::new(1.0, 1.0, 1.0, alpha * layer.alpha),
-                    DrawTextureParams {
-                        dest_size: Some(size),
-                        ..Default::default()
-                    },
-                );
+            for piece in pieces {
+                let Some(key) = self.resolve_image(&piece.file, &layer.path) else {
+                    continue;
+                };
+                if let Some(texture) = self.texture(&key).await {
+                    draw_texture_ex(
+                        &texture,
+                        origin.x + piece.x * zoom,
+                        origin.y + piece.y * zoom,
+                        tint,
+                        DrawTextureParams {
+                            dest_size: Some(vec2(texture.width(), texture.height()) * zoom),
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
     }
@@ -139,7 +172,12 @@ impl Engine {
             if let Some(layer) = &frame.foreground
                 && let Some(body_key) = self.resolve_image(&layer.file, &layer.path)
             {
-                let body_position = self.image_position(&body_key);
+                let body_position = self.foreground_image_position(
+                    &layer.position_group,
+                    &layer.file,
+                    &layer.file,
+                    &body_key,
+                );
                 let position = body_position + vec2(layer.x, layer.y);
                 if let Some(texture) = self.texture(&body_key).await {
                     draw_texture(&texture, position.x, position.y, WHITE);
@@ -147,7 +185,12 @@ impl Engine {
                 if let Some(face) = &layer.face
                     && let Some(face_key) = self.resolve_image(face, &layer.path)
                 {
-                    let face_position = self.image_position(&face_key);
+                    let face_position = self.foreground_image_position(
+                        &layer.position_group,
+                        &layer.file,
+                        face,
+                        &face_key,
+                    );
                     let position = position + face_position - body_position;
                     if let Some(texture) = self.texture(&face_key).await {
                         draw_texture(&texture, position.x, position.y, WHITE);
@@ -210,7 +253,12 @@ impl Engine {
             let Some(body_key) = self.resolve_image(&layer.file, &layer.path) else {
                 continue;
             };
-            let body_position = self.image_position(&body_key);
+            let body_position = self.foreground_image_position(
+                &layer.position_group,
+                &layer.file,
+                &layer.file,
+                &body_key,
+            );
             let animation_offset = self
                 .layer_animations
                 .iter()
@@ -224,7 +272,12 @@ impl Engine {
             if let Some(face) = &layer.face
                 && let Some(face_key) = self.resolve_image(face, &layer.path)
             {
-                let face_position = self.image_position(&face_key);
+                let face_position = self.foreground_image_position(
+                    &layer.position_group,
+                    &layer.file,
+                    face,
+                    &face_key,
+                );
                 let relative_position = face_position - body_position;
                 let position = group_position + relative_position;
                 if let Some(texture) = self.texture(&face_key).await {
@@ -246,18 +299,6 @@ impl Engine {
         vague: f32,
         now: f64,
     ) {
-        let target = self
-            .transition_render_target
-            .get_or_insert_with(|| render_target(STAGE_W as u32, STAGE_H as u32))
-            .clone();
-        target.texture.set_filter(FilterMode::Linear);
-        let mut target_camera = stage_camera();
-        target_camera.render_target = Some(target.clone());
-        set_camera(&target_camera);
-        clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
-        self.draw_scene(&destination, now, 1.0).await;
-        set_camera(&stage_camera());
-
         if self.transition_mask_material.is_none() {
             let pipeline_params = PipelineParams {
                 color_blend: Some(BlendState::new(
@@ -269,7 +310,7 @@ impl Engine {
             };
             self.transition_mask_material = load_material(
                 ShaderSource::Glsl {
-                    vertex: FRAME_MASK_VERTEX,
+                    vertex: TRANSITION_MASK_VERTEX,
                     fragment: TRANSITION_MASK_FRAGMENT,
                 },
                 MaterialParams {
@@ -293,17 +334,7 @@ impl Engine {
         material.set_uniform("Progress", progress);
         material.set_uniform("Vague", vague);
         gl_use_material(&material);
-        draw_texture_ex(
-            &target.texture,
-            0.0,
-            0.0,
-            WHITE,
-            DrawTextureParams {
-                dest_size: Some(vec2(STAGE_W, STAGE_H)),
-                flip_y: true,
-                ..Default::default()
-            },
-        );
+        self.draw_scene(&destination, now, 1.0).await;
         gl_use_default_material();
     }
 
@@ -353,6 +384,25 @@ impl Engine {
         }
         self.layer_animations
             .retain(|animation| now - animation.started < animation.duration);
+        self.background_layer_animations
+            .retain(|animation| now - animation.started < animation.duration);
+        if let Some(key) = self
+            .brand_logo
+            .as_ref()
+            .and_then(|state| state.texture.clone())
+            && let Some(texture) = self.texture(&key).await
+        {
+            draw_texture_ex(
+                &texture,
+                0.0,
+                0.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                    ..Default::default()
+                },
+            );
+        }
         if let Some(tone) = &self.color_tone {
             draw_color_tone(tone);
         }
@@ -367,7 +417,11 @@ impl Engine {
             }
         }
         if self.wait == WaitState::Choice {
-            self.draw_choices(font).await;
+            if self.external_map.is_some() {
+                self.draw_external_map().await;
+            } else {
+                self.draw_choices(font).await;
+            }
         }
         if self.wait == WaitState::End {
             draw_end(font, &self.script_name);
@@ -379,15 +433,17 @@ impl Engine {
                 self.flash = None;
             }
         }
-        draw_hud(
-            font,
-            self.auto,
-            self.skip,
-            &self.status,
-            &self.script_name,
-            (self.preload_queue.len() + self.preload_active).min(self.preload_total),
-            self.preload_total,
-        );
+        if self.external_map.is_none() {
+            draw_hud(
+                font,
+                self.auto,
+                self.skip,
+                &self.status,
+                &self.script_name,
+                (self.preload_queue.len() + self.preload_active).min(self.preload_total),
+                self.preload_total,
+            );
+        }
         if self.settings.show_debug_info {
             draw_debug_info(
                 font,
@@ -414,17 +470,170 @@ impl Engine {
         let Some(body_key) = self.resolve_image(&portrait.file, &portrait.path) else {
             return;
         };
-        let body_position = self.image_position(&body_key) + WINDOW_OFFSET;
+        let body_position =
+            self.foreground_image_position("", &portrait.file, &portrait.file, &body_key)
+                + WINDOW_OFFSET;
         if let Some(texture) = self.texture(&body_key).await {
             draw_texture(&texture, body_position.x, body_position.y, WHITE);
         }
         if let Some(face) = &portrait.face
             && let Some(face_key) = self.resolve_image(face, &portrait.path)
         {
-            let face_position = self.image_position(&face_key) + WINDOW_OFFSET;
+            let face_position =
+                self.foreground_image_position("", &portrait.file, face, &face_key) + WINDOW_OFFSET;
             if let Some(texture) = self.texture(&face_key).await {
                 draw_texture(&texture, face_position.x, face_position.y, WHITE);
             }
+        }
+    }
+
+    pub(super) async fn draw_external_map(&mut self) {
+        const BUTTON_RECTS: [Rect; 8] = [
+            Rect::new(66.0, 516.0, 136.0, 88.0),
+            Rect::new(236.0, 610.0, 136.0, 88.0),
+            Rect::new(196.0, 410.0, 136.0, 88.0),
+            Rect::new(419.0, 516.0, 136.0, 88.0),
+            Rect::new(889.0, 116.0, 136.0, 88.0),
+            Rect::new(948.0, 305.0, 136.0, 88.0),
+            Rect::new(693.0, 117.0, 136.0, 88.0),
+            Rect::new(239.0, 221.0, 136.0, 88.0),
+        ];
+        const MARKER_POSITIONS: [Vec2; 8] = [
+            Vec2::new(50.0, 394.0),
+            Vec2::new(225.0, 489.0),
+            Vec2::new(182.0, 290.0),
+            Vec2::new(405.0, 394.0),
+            Vec2::new(875.0, 1.0),
+            Vec2::new(934.0, 184.0),
+            Vec2::new(679.0, 0.0),
+            Vec2::new(225.0, 101.0),
+        ];
+        const SYSTEM_BUTTONS: [(Rect, f32); 3] = [
+            (Rect::new(783.0, 677.0, 136.0, 36.0), 264.0),
+            (Rect::new(956.0, 677.0, 136.0, 36.0), 300.0),
+            (Rect::new(1123.0, 677.0, 136.0, 36.0), 336.0),
+        ];
+
+        let Some(map) = self.external_map.clone() else {
+            return;
+        };
+        let Some(background) = self.texture(&map.background).await else {
+            return;
+        };
+        let Some(sprites) = self.texture(&map.sprites).await else {
+            return;
+        };
+        draw_texture(&background, 0.0, 0.0, WHITE);
+
+        let mouse = mouse_stage_position();
+        let mouse_moved = self.choice_mouse_position != Some(mouse);
+        let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
+        if mouse_moved {
+            self.focused_choice = None;
+            self.choice_mouse_position = Some(mouse);
+        }
+        let marker_at = |location: usize| {
+            map.markers
+                .iter()
+                .find(|marker| marker.location == location)
+                .copied()
+        };
+
+        for marker in &map.markers {
+            let position = MARKER_POSITIONS[marker.location - 1];
+            draw_texture_ex(
+                &sprites,
+                position.x,
+                position.y,
+                WHITE,
+                DrawTextureParams {
+                    source: Some(Rect::new(
+                        marker.route_index as f32 * 160.0,
+                        264.0,
+                        160.0,
+                        208.0,
+                    )),
+                    ..Default::default()
+                },
+            );
+        }
+
+        for location in 1..=8 {
+            let rect = BUTTON_RECTS[location - 1];
+            let marker = marker_at(location);
+            let hovered = marker.is_some() && rect.contains(mouse);
+            if hovered && (mouse_moved || mouse_clicked) {
+                self.focused_choice = marker.map(|marker| marker.choice_index);
+            }
+            let focused =
+                marker.is_some_and(|marker| self.focused_choice == Some(marker.choice_index));
+            let source_y = external_map_button_source_y(marker.is_some(), focused);
+            draw_texture_ex(
+                &sprites,
+                rect.x,
+                rect.y,
+                WHITE,
+                DrawTextureParams {
+                    source: Some(Rect::new(
+                        (location - 1) as f32 * 136.0,
+                        source_y,
+                        136.0,
+                        88.0,
+                    )),
+                    ..Default::default()
+                },
+            );
+        }
+
+        for (index, (rect, source_y)) in SYSTEM_BUTTONS.into_iter().enumerate() {
+            let hovered = rect.contains(mouse);
+            draw_texture_ex(
+                &sprites,
+                rect.x,
+                rect.y,
+                WHITE,
+                DrawTextureParams {
+                    source: Some(Rect::new(
+                        if hovered { 776.0 } else { 640.0 },
+                        source_y,
+                        136.0,
+                        36.0,
+                    )),
+                    ..Default::default()
+                },
+            );
+            if hovered && mouse_clicked {
+                match index {
+                    0 => {
+                        if let Err(error) = self.save() {
+                            self.status = format!("Failed to save: {error}");
+                        } else {
+                            self.status = "Saved".to_owned();
+                        }
+                    }
+                    1 => {
+                        if let Err(error) = self.load_save().await {
+                            self.status = format!("Failed to load: {error}");
+                        }
+                    }
+                    2 => {
+                        self.settings_ui = Some(SettingsUi { selected: 0 });
+                        self.auto = false;
+                        self.skip = false;
+                    }
+                    _ => unreachable!(),
+                }
+                return;
+            }
+        }
+
+        if mouse_clicked
+            && let Some(choice) = self
+                .focused_choice
+                .and_then(|index| self.choices.get(index))
+                .cloned()
+        {
+            self.confirm_choice(choice).await;
         }
     }
 
@@ -477,5 +686,15 @@ impl Engine {
                 break;
             }
         }
+    }
+}
+
+pub(super) fn external_map_button_source_y(enabled: bool, focused: bool) -> f32 {
+    if !enabled {
+        176.0
+    } else if focused {
+        88.0
+    } else {
+        0.0
     }
 }

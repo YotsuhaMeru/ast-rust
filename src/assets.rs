@@ -1,3 +1,4 @@
+use crate::config::GameConfig;
 use anyhow::{Context, Result};
 use artemis_ast_runtime::pfs::{self, Archive, Entry, ReadJob};
 use std::{
@@ -13,6 +14,7 @@ pub struct AssetSource(Rc<AssetSourceInner>);
 
 struct AssetSourceInner {
     kind: AssetSourceKind,
+    config: GameConfig,
     save_path: PathBuf,
     external_root: PathBuf,
 }
@@ -58,41 +60,48 @@ impl AssetSource {
     }
 
     pub fn open_with_external_root(path: &Path, external_root: PathBuf) -> Result<Self> {
-        if path.is_dir() {
-            return Ok(Self(Rc::new(AssetSourceInner {
-                kind: AssetSourceKind::Directory(path.to_path_buf()),
-                save_path: external_root.join("rust_savedata.json"),
-                external_root,
-            })));
-        }
+        let kind = if path.is_dir() {
+            AssetSourceKind::Directory(path.to_path_buf())
+        } else {
+            let base = pfs::base_archive_path(path)?;
+            let archive_paths = pfs::discover_archive_set(&base)?;
+            let mut archives = Vec::with_capacity(archive_paths.len());
+            let mut entries = HashMap::new();
 
-        let base = pfs::base_archive_path(path)?;
-        let archive_paths = pfs::discover_archive_set(&base)?;
-        let mut archives = Vec::with_capacity(archive_paths.len());
-        let mut entries = HashMap::new();
-
-        for archive_path in &archive_paths {
-            let archive = Archive::open(archive_path).with_context(|| {
-                format!("failed to open PFS archive {}", archive_path.display())
-            })?;
-            let archive_index = archives.len();
-            for entry in archive.entries() {
-                entries.insert(
-                    normalize_str(entry.path()),
-                    ArchiveEntry {
-                        archive: archive_index,
-                        entry: entry.clone(),
-                    },
-                );
+            for archive_path in &archive_paths {
+                let archive = Archive::open(archive_path).with_context(|| {
+                    format!("failed to open PFS archive {}", archive_path.display())
+                })?;
+                let archive_index = archives.len();
+                for entry in archive.entries() {
+                    entries.insert(
+                        normalize_str(entry.path()),
+                        ArchiveEntry {
+                            archive: archive_index,
+                            entry: entry.clone(),
+                        },
+                    );
+                }
+                archives.push(RefCell::new(archive));
             }
-            archives.push(RefCell::new(archive));
-        }
+            AssetSourceKind::Archives { archives, entries }
+        };
 
-        Ok(Self(Rc::new(AssetSourceInner {
-            kind: AssetSourceKind::Archives { archives, entries },
+        let mut source = Self(Rc::new(AssetSourceInner {
+            kind,
+            config: GameConfig::default(),
             save_path: external_root.join("rust_savedata.json"),
             external_root,
-        })))
+        }));
+        const TABLE_PATH: &str = "system/table/list_windows.tbl";
+        if source.contains(TABLE_PATH) {
+            let table = source.read_string(TABLE_PATH)?;
+            let config = GameConfig::from_table_source(&table, TABLE_PATH)?;
+            Rc::get_mut(&mut source.0)
+                .expect("new asset source must be uniquely owned")
+                .config = config;
+        }
+        Ok(source)
     }
 
     pub fn contains(&self, path: &str) -> bool {
@@ -150,26 +159,34 @@ impl AssetSource {
     }
 
     pub fn list_scripts(&self) -> Result<Vec<String>> {
+        let script_path = self.0.config.script_path.trim_end_matches('/');
+        let archive_prefix = format!("{}/", normalize_str(script_path));
         let mut scripts = match &self.0.kind {
-            AssetSourceKind::Directory(root) => fs::read_dir(root.join("script"))?
+            AssetSourceKind::Directory(root) => fs::read_dir(root.join(native_path(script_path)))?
                 .filter_map(Result::ok)
                 .filter_map(|entry| entry.file_name().into_string().ok())
                 .collect::<Vec<_>>(),
             AssetSourceKind::Archives { entries, .. } => entries
                 .keys()
-                .filter_map(|path| path.strip_prefix("script/"))
+                .filter_map(|path| path.strip_prefix(&archive_prefix))
                 .filter(|path| !path.contains('/'))
                 .map(str::to_owned)
                 .collect::<Vec<_>>(),
         };
+        let extension = self.0.config.script_extension.to_ascii_lowercase();
+        let brand_script = self.0.config.brand_script_name().to_ascii_lowercase();
         scripts.retain(|name| {
-            name.to_ascii_lowercase().ends_with(".ast")
+            name.to_ascii_lowercase().ends_with(&extension)
                 && !name.starts_with("scene_")
-                && name != "brandlogo.ast"
+                && name.to_ascii_lowercase() != brand_script
         });
         scripts.sort();
         scripts.dedup();
         Ok(scripts)
+    }
+
+    pub fn config(&self) -> &GameConfig {
+        &self.0.config
     }
 
     pub fn save_path(&self) -> &Path {

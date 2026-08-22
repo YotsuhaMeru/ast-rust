@@ -52,6 +52,36 @@ pub struct Position {
     pub command: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExternalMapRoute {
+    pub caption: &'static str,
+    pub flag: &'static str,
+    pub scripts: [&'static str; 3],
+}
+
+pub const RASPBERRY_MAP_ROUTES: [ExternalMapRoute; 4] = [
+    ExternalMapRoute {
+        caption: "瑠莉",
+        flag: "f.ruri",
+        scripts: ["瑠莉-01", "瑠莉-02", "瑠莉-04"],
+    },
+    ExternalMapRoute {
+        caption: "美琴",
+        flag: "f.miko",
+        scripts: ["美琴-01", "美琴-02", "美琴-04"],
+    },
+    ExternalMapRoute {
+        caption: "悠",
+        flag: "f.yuu_",
+        scripts: ["悠-01", "悠-02", "悠-04"],
+    },
+    ExternalMapRoute {
+        caption: "みなと",
+        flag: "f.mina",
+        scripts: ["みなと-01", "みなと-02", "みなと-04"],
+    },
+];
+
 impl Script {
     pub fn load_source(source: &str, name: &str) -> Result<Self> {
         let root = parse_document(source).with_context(|| format!("failed to parse {name}"))?;
@@ -108,14 +138,24 @@ impl Script {
         Ok(script)
     }
 
-    pub fn dialogue_for_key(&self, key: Option<&str>) -> Option<&Dialogue> {
-        self.dialogue.get(&text_index_for_key(key)?)
+    pub fn dialogue_for_block(&self, block_index: usize) -> Option<&Dialogue> {
+        let block = self.blocks.get(block_index)?;
+        let text_index = block
+            .language_key
+            .as_deref()
+            .and_then(|key| text_index_for_key(Some(key)))
+            .unwrap_or(block_index + 1);
+        self.dialogue.get(&text_index)
     }
 
-    pub fn choices_for_key(&self, key: Option<&str>) -> Option<&[String]> {
-        self.choices
-            .get(&text_index_for_key(key)?)
-            .map(Vec::as_slice)
+    pub fn choices_for_block(&self, block_index: usize) -> Option<&[String]> {
+        let block = self.blocks.get(block_index)?;
+        let text_index = block
+            .language_key
+            .as_deref()
+            .and_then(|key| text_index_for_key(Some(key)))
+            .unwrap_or(block_index + 1);
+        self.choices.get(&text_index).map(Vec::as_slice)
     }
 }
 
@@ -168,6 +208,30 @@ impl Command {
     pub fn integer(&self, key: &str) -> Option<i64> {
         self.arguments.integer(key)
     }
+
+    pub fn is_external_map_select(&self) -> bool {
+        self.name == "select"
+            && self.string("mode") == Some("ex")
+            && self.string("func") == Some("map")
+    }
+
+    pub fn is_choice_option(&self) -> bool {
+        self.name == "select" && self.string("text").is_some() && self.string("mode").is_none()
+    }
+}
+
+impl ExternalMapRoute {
+    pub fn destination(self, current_progress: f64) -> Option<(&'static str, f64)> {
+        let current_progress = current_progress as i64;
+        match current_progress {
+            0 | 1 => Some((
+                self.scripts[current_progress as usize],
+                (current_progress + 1) as f64,
+            )),
+            2 => Some((self.scripts[2], -1.0)),
+            _ => None,
+        }
+    }
 }
 
 impl Dialogue {
@@ -177,6 +241,11 @@ impl Dialogue {
         };
         let speaker = table
             .table("name")
+            .or_else(|| {
+                table
+                    .table("ja")
+                    .and_then(|language| language.table("name"))
+            })
             .and_then(|name| name.string("name"))
             .unwrap_or_default()
             .to_owned();
@@ -343,13 +412,17 @@ mod tests {
     use super::*;
     use crate::{assets::AssetSource, parser::parse_document};
     use artemis_ast_runtime::pfs::{self, Archive};
-    use std::{collections::HashSet, path::Path};
+    use std::{
+        collections::{BTreeSet, HashSet},
+        fs,
+        path::Path,
+    };
 
     #[test]
     fn converts_blocks_and_dialogue() {
         let root = parse_document(r#"ast={{{"text"},lang="lang_00000"},text={[1]={name={name="華乃"},ja={{"前半",{"rt2"},{"ruby",text="こうはん"},"後半",{"/ruby"}}},vo={{"vo",file="fem_kan_1",ch="kan"}}}},label={}}"#).unwrap();
         let script = Script::from_table(&root).unwrap();
-        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+        let line = script.dialogue_for_block(0).unwrap();
         assert_eq!(line.speaker, "華乃");
         assert_eq!(line.text, "前半\n後半");
         assert_eq!(
@@ -364,13 +437,40 @@ mod tests {
     }
 
     #[test]
+    fn resolves_raspberry_dialogue_and_voice_by_block_position_without_language_keys() {
+        let root = parse_document(
+            r#"ast={{{"text"}},{{"text"}},text={[1]={ja={{"地の文"}}},[2]={vo={{"vo",file="com_min_0045",ch="min"}},ja={name={"name",name="みなと"},{"台詞"}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+
+        assert_eq!(script.dialogue_for_block(0).unwrap().text, "地の文");
+        let voiced = script.dialogue_for_block(1).unwrap();
+        assert_eq!(voiced.speaker, "みなと");
+        assert_eq!(voiced.text, "台詞");
+        assert_eq!(voiced.voice_file.as_deref(), Some("com_min_0045"));
+        assert_eq!(voiced.voice_character.as_deref(), Some("min"));
+    }
+
+    #[test]
+    fn explicit_language_key_takes_priority_over_block_position() {
+        let root = parse_document(
+            r#"ast={{{"text"},lang="lang_00001"},text={[1]={ja={{"位置"}}},[2]={ja={{"言語キー"}}}},label={}}"#,
+        )
+        .unwrap();
+        let script = Script::from_table(&root).unwrap();
+
+        assert_eq!(script.dialogue_for_block(0).unwrap().text, "言語キー");
+    }
+
+    #[test]
     fn converts_gaiji_to_visible_text() {
         let root = parse_document(
             r#"ast={{{"text"},lang="lang_00000"},text={[1]={ja={{"番号",{"gaiji",text="①"},{"gaiji",text="②"}}}}},label={}}"#,
         )
         .unwrap();
         let script = Script::from_table(&root).unwrap();
-        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+        let line = script.dialogue_for_block(0).unwrap();
 
         assert_eq!(line.text, "番号①②");
     }
@@ -382,7 +482,7 @@ mod tests {
         )
         .unwrap();
         let script = Script::from_table(&root).unwrap();
-        let line = script.dialogue_for_key(Some("lang_00000")).unwrap();
+        let line = script.dialogue_for_block(0).unwrap();
 
         assert_eq!(line.text, "「小声」大声");
         assert_eq!(
@@ -403,6 +503,49 @@ mod tests {
     }
 
     #[test]
+    fn resolves_raspberry_external_map_progression() {
+        let command = Command::from_value(
+            &parse_document(r#"{{"select",mode="ex",func="map"}}"#)
+                .unwrap()
+                .array[0],
+        )
+        .unwrap();
+        assert!(command.is_external_map_select());
+
+        let route = RASPBERRY_MAP_ROUTES[0];
+        assert_eq!(route.destination(0.0), Some(("瑠莉-01", 1.0)));
+        assert_eq!(route.destination(1.0), Some(("瑠莉-02", 2.0)));
+        assert_eq!(route.destination(2.0), Some(("瑠莉-04", -1.0)));
+        assert_eq!(route.destination(-1.0), None);
+    }
+
+    #[test]
+    fn keeps_normal_hamidashi_select_distinct_from_external_map() {
+        let command = Command::from_value(
+            &parse_document(r#"{{"select",label="select01",text="select"}}"#)
+                .unwrap()
+                .array[0],
+        )
+        .unwrap();
+
+        assert!(!command.is_external_map_select());
+        assert!(command.is_choice_option());
+    }
+
+    #[test]
+    fn recognizes_raspberry_direct_caption_choice_and_system_terminator() {
+        let root = parse_document(
+            r#"{{"select",label="min1",text="うっちゃる"},{"select",name="min-04_01",mode="sys"}}"#,
+        )
+        .unwrap();
+        let option = Command::from_value(&root.array[0]).unwrap();
+        let terminator = Command::from_value(&root.array[1]).unwrap();
+
+        assert!(option.is_choice_option());
+        assert!(!terminator.is_choice_option());
+    }
+
+    #[test]
     fn converts_choice_captions() {
         let root = parse_document(
             r#"ast={{{"select",label="select01",text="select"},{"select",label="select02",text="select"},{"select",name="sample"},lang="lang_00000"},text={[1]={select={ja={"アテナイ式","スパルタ式"}}}},label={}}"#,
@@ -411,7 +554,7 @@ mod tests {
         let script = Script::from_table(&root).unwrap();
 
         assert_eq!(
-            script.choices_for_key(Some("lang_00000")),
+            script.choices_for_block(0),
             Some(["アテナイ式".to_owned(), "スパルタ式".to_owned()].as_slice())
         );
     }
@@ -426,9 +569,14 @@ mod tests {
         let path = "script/共通-29.ast";
         let source = assets.read_string(path).unwrap();
         let script = Script::load_source(&source, path).unwrap();
+        let block_index = script
+            .blocks
+            .iter()
+            .position(|block| block.language_key.as_deref() == Some("lang_00128"))
+            .unwrap();
 
         assert_eq!(
-            script.choices_for_key(Some("lang_00128")),
+            script.choices_for_block(block_index),
             Some(["アテナイ式".to_owned(), "スパルタ式".to_owned()].as_slice())
         );
     }
@@ -459,5 +607,45 @@ mod tests {
             Script::load_source(&source, path).unwrap_or_else(|error| panic!("{path}: {error:#}"));
         }
         assert!(scripts.len() >= 200, "expected the supplied AST corpus");
+    }
+
+    #[test]
+    fn parses_unpacked_development_script_corpora() {
+        for (game, directory) in [
+            ("hamidashi", "dev/unpacked_assets_hamidashi/script"),
+            ("raspberry", "dev/unpacked_assets_raspberry/script"),
+        ] {
+            let directory = Path::new(directory);
+            if !directory.is_dir() {
+                continue;
+            }
+
+            let mut script_count = 0;
+            let mut commands = BTreeSet::new();
+            for entry in fs::read_dir(directory).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if !path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("ast"))
+                {
+                    continue;
+                }
+                let source = fs::read_to_string(&path).unwrap();
+                let name = path.to_string_lossy();
+                let script = Script::load_source(&source, &name)
+                    .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+                script_count += 1;
+                commands.extend(
+                    script
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.commands)
+                        .map(|command| command.name.clone()),
+                );
+            }
+
+            assert!(script_count > 0, "expected unpacked {game} AST scripts");
+            eprintln!("{game}: {script_count} scripts, commands={commands:?}");
+        }
     }
 }

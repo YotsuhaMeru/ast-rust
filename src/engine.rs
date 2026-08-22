@@ -18,15 +18,15 @@ use self::{
     graphics::{
         Viewport, draw_debug_info, draw_dialogue, draw_end, draw_hud, draw_settings,
         draw_text_center, image_animation_descriptor, image_candidates, mouse_stage_position,
-        parse_image_animation, png_position, stage_camera, viewport,
+        parse_image_animation, parse_image_composite, png_position, stage_camera, viewport,
     },
     media::{
-        MOVIE_FRAME_BYTES, movie_finished, resolve_movie_path, spawn_movie_audio,
+        MOVIE_FRAME_BYTES, movie_finished, resolve_movie_path_with_extension, spawn_movie_audio,
         spawn_movie_decoder, staff_image_parts, staff_roll_duration, staff_roll_spec,
     },
     scene::{
         activate_image_tweens, animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame,
+        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_composite,
         background_layer_from_command_with_skip, base_background_layer_from_command,
         draw_color_tone, evaluate_flag_condition, evaluate_flag_expression, flash_color,
         framed_foreground_offset, image_layer_transform_at, layer_animation_offset,
@@ -38,7 +38,7 @@ use self::{
 };
 use crate::{
     assets::AssetSource,
-    ast::{Command, Dialogue, Position, Script},
+    ast::{Command, Dialogue, Position, RASPBERRY_MAP_ROUTES, Script},
 };
 use anyhow::{Context, Result};
 use macroquad::{
@@ -142,6 +142,24 @@ struct ImageLayer {
     animation_frame_seconds: f64,
     #[serde(default)]
     animation_started: f64,
+    #[serde(default)]
+    composite_pieces: Vec<ImageCompositePiece>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ImageCompositePiece {
+    file: String,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ImageComposite {
+    base_x: f32,
+    base_y: f32,
+    anchor_x: f32,
+    anchor_y: f32,
+    pieces: Vec<ImageCompositePiece>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +172,8 @@ struct ImageAnimation {
 struct Layer {
     id: i64,
     character: Option<String>,
+    #[serde(default)]
+    position_group: String,
     file: String,
     face: Option<String>,
     path: String,
@@ -259,6 +279,39 @@ struct Choice {
     number: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExternalMapMarker {
+    choice_index: usize,
+    route_index: usize,
+    location: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalMapState {
+    background: String,
+    sprites: String,
+    markers: Vec<ExternalMapMarker>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ExternalLinkButton {
+    rect: Rect,
+    url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct KeySkipTarget {
+    key: String,
+    file: Option<String>,
+    label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BrandLogoState {
+    texture: Option<String>,
+    wait_milliseconds: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChoiceDestination {
     Script { file: String, label: Option<String> },
@@ -270,6 +323,13 @@ enum ChoiceDestination {
 struct ChoiceResolution {
     expression: Option<String>,
     destination: ChoiceDestination,
+}
+
+fn choice_option_caption(command: &Command, localized_caption: String) -> String {
+    match command.string("text") {
+        Some("select") | None => localized_caption,
+        Some(caption) => caption.to_owned(),
+    }
 }
 
 fn resolve_choice(choice: &Choice) -> ChoiceResolution {
@@ -291,6 +351,67 @@ fn resolve_choice(choice: &Choice) -> ChoiceResolution {
 
 fn auto_choice_number(auto: Option<i64>, finish01: u8) -> Option<usize> {
     (auto == Some(1) && finish01 < 2).then_some(usize::from(finish01) + 1)
+}
+
+fn move_external_map_focus(
+    current: Option<usize>,
+    markers: &[ExternalMapMarker],
+    direction: i32,
+) -> Option<usize> {
+    const UP: [usize; 8] = [3, 4, 6, 1, 5, 8, 5, 7];
+    const DOWN: [usize; 8] = [4, 2, 1, 2, 7, 3, 8, 6];
+    if markers.is_empty() {
+        return None;
+    }
+    let current_marker = current
+        .and_then(|choice_index| {
+            markers
+                .iter()
+                .find(|marker| marker.choice_index == choice_index)
+        })
+        .unwrap_or(&markers[0]);
+    let links = if direction < 0 { UP } else { DOWN };
+    let mut location = current_marker.location;
+    for _ in 0..links.len() {
+        location = links[location - 1];
+        if let Some(marker) = markers.iter().find(|marker| marker.location == location) {
+            return Some(marker.choice_index);
+        }
+    }
+    Some(current_marker.choice_index)
+}
+
+const RASPBERRY_MAP_LOCATIONS: [[usize; 3]; 4] = [[1, 1, 5], [2, 6, 2], [4, 7, 3], [8, 8, 8]];
+
+fn external_map_content(flags: &HashMap<String, f64>) -> (Vec<Choice>, Vec<ExternalMapMarker>) {
+    let mut choices = Vec::new();
+    let mut markers = Vec::new();
+    for (route_index, route) in RASPBERRY_MAP_ROUTES.iter().enumerate() {
+        let current_progress = flags.get(route.flag).copied().unwrap_or_default();
+        let Some((file, next_progress)) = route.destination(current_progress) else {
+            continue;
+        };
+        let stage = if current_progress <= 0.0 {
+            0
+        } else {
+            current_progress as usize
+        };
+        let choice_index = choices.len();
+        choices.push(Choice {
+            text: route.caption.to_owned(),
+            target_file: Some(file.to_owned()),
+            target_label: None,
+            expression: Some(format!("{}={next_progress}", route.flag)),
+            condition: None,
+            number: choice_index + 1,
+        });
+        markers.push(ExternalMapMarker {
+            choice_index,
+            route_index,
+            location: RASPBERRY_MAP_LOCATIONS[route_index][stage.min(2)],
+        });
+    }
+    (choices, markers)
 }
 
 fn choice_by_number(choices: &[Choice], number: usize) -> Option<Choice> {
@@ -584,11 +705,11 @@ pub struct Engine {
     framed_foregrounds: Vec<FramedForeground>,
     frame_render_target: Option<RenderTarget>,
     frame_mask_material: Option<Material>,
-    transition_render_target: Option<RenderTarget>,
     transition_mask_material: Option<Material>,
     portrait_candidates: HashMap<String, MessagePortrait>,
     active_portrait: Option<MessagePortrait>,
     layer_animations: Vec<LayerAnimation>,
+    background_layer_animations: Vec<LayerAnimation>,
     quake: Option<QuakeEffect>,
     flash: Option<FlashEffect>,
     transition: Option<TransitionEffect>,
@@ -601,9 +722,13 @@ pub struct Engine {
     save_title: String,
     unlocked_scenes: HashSet<String>,
     dialogue: Option<Dialogue>,
+    external_link_button: Option<ExternalLinkButton>,
+    key_skip_target: Option<KeySkipTarget>,
+    brand_logo: Option<BrandLogoState>,
     choices: Vec<Choice>,
     focused_choice: Option<usize>,
     choice_mouse_position: Option<Vec2>,
+    external_map: Option<ExternalMapState>,
     pending_choices: Vec<Choice>,
     wait: WaitState,
     bgm: Option<BgmPlayback>,
@@ -624,7 +749,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(assets: AssetSource, script_name: &str) -> Result<Self> {
-        let script_name = normalize_script_name(script_name);
+        let script_name = normalize_script_name(&assets, script_name);
         let script = load_script(&assets, &script_name)?;
         let settings = Settings::load(&settings_path(&assets));
         let (preload_sender, preload_receiver) = mpsc::channel();
@@ -654,23 +779,34 @@ impl Engine {
             framed_foregrounds: Vec::new(),
             frame_render_target: None,
             frame_mask_material: None,
-            transition_render_target: None,
             transition_mask_material: None,
             portrait_candidates: HashMap::new(),
             active_portrait: None,
             layer_animations: Vec::new(),
+            background_layer_animations: Vec::new(),
             quake: None,
             flash: None,
             transition: None,
             pending_scene_snapshot: None,
             color_tone: None,
-            flags: HashMap::new(),
+            flags: [
+                ("s.windows".to_owned(), 1.0),
+                ("s.android".to_owned(), 0.0),
+                ("s.trial".to_owned(), 0.0),
+                ("s.cs".to_owned(), 0.0),
+            ]
+            .into_iter()
+            .collect(),
             save_title: String::new(),
             unlocked_scenes: HashSet::new(),
             dialogue: None,
+            external_link_button: None,
+            key_skip_target: None,
+            brand_logo: None,
             choices: Vec::new(),
             focused_choice: None,
             choice_mouse_position: None,
+            external_map: None,
             pending_choices: Vec::new(),
             wait: WaitState::None,
             bgm: None,

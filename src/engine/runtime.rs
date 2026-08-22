@@ -3,6 +3,10 @@ use super::*;
 
 impl Engine {
     pub(super) async fn handle_hotkeys(&mut self) -> Result<()> {
+        if key_skip_input_pressed(self.key_skip_target.as_ref()) {
+            self.activate_key_skip().await?;
+            return Ok(());
+        }
         if is_key_pressed(KeyCode::F1) {
             if self.settings_ui.is_some() {
                 self.close_settings();
@@ -19,6 +23,13 @@ impl Engine {
         if self.wait == WaitState::Choice {
             self.handle_choice_input().await;
             return Ok(());
+        }
+        if is_mouse_button_pressed(MouseButton::Left)
+            && let Some(button) = self.external_link_button.as_ref()
+            && button.rect.contains(mouse_stage_position())
+            && let Err(error) = open_external_url(&button.url)
+        {
+            self.status = format!("Failed to open external link: {error}");
         }
         if is_key_pressed(KeyCode::Escape) {
             self.stop_all_audio();
@@ -55,8 +66,11 @@ impl Engine {
         let direction =
             i32::from(is_key_pressed(KeyCode::Down)) - i32::from(is_key_pressed(KeyCode::Up));
         if direction != 0 {
-            self.focused_choice =
-                move_choice_focus(self.focused_choice, self.choices.len(), direction);
+            self.focused_choice = if let Some(map) = &self.external_map {
+                move_external_map_focus(self.focused_choice, &map.markers, direction)
+            } else {
+                move_choice_focus(self.focused_choice, self.choices.len(), direction)
+            };
         }
         if (is_key_pressed(KeyCode::Enter) || is_key_pressed(KeyCode::Space))
             && let Some(choice) = self
@@ -224,9 +238,15 @@ impl Engine {
         if let WaitState::Timed(deadline) = self.wait {
             return self.skip || now >= deadline;
         }
+        let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
+        let external_link_clicked = mouse_clicked
+            && self
+                .external_link_button
+                .as_ref()
+                .is_some_and(|button| button.rect.contains(mouse_stage_position()));
         let clicked = is_key_pressed(KeyCode::Space)
             || is_key_pressed(KeyCode::Enter)
-            || is_mouse_button_pressed(MouseButton::Left);
+            || (mouse_clicked && !external_link_clicked);
         if self.wait == WaitState::Transition {
             let Some(effect) = self.transition.as_ref() else {
                 self.wait = WaitState::None;
@@ -280,12 +300,7 @@ impl Engine {
                 // remain pending after the first image and never reach the screen.
                 self.flush_pending_scene_for_wait();
                 self.message_visible = true;
-                let language = self
-                    .script
-                    .blocks
-                    .get(self.position.block)
-                    .and_then(|block| block.language_key.as_deref());
-                self.dialogue = self.script.dialogue_for_key(language).cloned();
+                self.dialogue = self.script.dialogue_for_block(self.position.block).cloned();
                 self.active_portrait = self.dialogue.as_ref().and_then(|line| {
                     self.portrait_candidates
                         .get(&line.speaker)
@@ -318,6 +333,7 @@ impl Engine {
             "fg" => self.apply_foreground_command(&command),
             "fgf" => self.apply_framed_foreground_command(&command),
             "fgact" => self.start_foreground_animation(&command),
+            "cgact" => self.start_background_animation(&command),
             "quake" => self.start_quake(&command),
             "flash" => self.start_flash(&command),
             "trans" | "extrans" => {
@@ -328,7 +344,16 @@ impl Engine {
             "colortone" => self.set_color_tone(&command),
             "movie" => {
                 if let Some(file) = command.string("file") {
-                    self.play_movie(file).await;
+                    let _ = self.play_movie(file).await;
+                }
+            }
+            "brandlogo" => {
+                if command
+                    .string("cond")
+                    .is_none_or(|condition| evaluate_flag_condition(&self.flags, condition))
+                    && self.apply_brand_logo_command(&command).await?
+                {
+                    return Ok(true);
                 }
             }
             "staffroll" => {
@@ -378,6 +403,15 @@ impl Engine {
             // These commands clear caches or optional notification/message UI
             // that this runtime does not retain, so their native equivalent is a no-op.
             "ntclear" | "cacheclear" => {}
+            "addbtn" => {
+                self.external_link_button = external_link_button(&command);
+            }
+            "keyskip" => {
+                self.key_skip_target = key_skip_target(&command);
+            }
+            "skipstop" => {
+                self.skip = false;
+            }
             "line" if command.string("mode") == Some("del") => {}
             "cgdel" => self.apply_background_layer_deletion(&command),
             "bgm" => {
@@ -471,6 +505,13 @@ impl Engine {
                     self.play_loop_voice(file, character, looped, volume).await;
                 }
             }
+            "vo2" => {
+                if !self.skip
+                    && let Some(file) = command.string("file")
+                {
+                    self.play_voice(file, command.string("ch")).await;
+                }
+            }
             "vostop" => {
                 let milliseconds = if self.skip {
                     0.0
@@ -480,12 +521,38 @@ impl Engine {
                 self.stop_voice_faded(milliseconds);
             }
             "select" => {
-                if command.string("text") == Some("select") {
+                if command.is_external_map_select() {
+                    self.pending_choices.clear();
+                    let (choices, markers) = external_map_content(&self.flags);
+                    self.choices = choices;
+                    self.focused_choice = None;
+                    self.choice_mouse_position = None;
+                    let background = self.assets.config().ui_asset("ja", "mw/mapbg");
+                    let sprites = self.assets.config().ui_asset("ja", "mw/map");
+                    self.external_map = (self.assets.contains(&background)
+                        && self.assets.contains(&sprites))
+                    .then_some(ExternalMapState {
+                        background,
+                        sprites,
+                        markers,
+                    });
+                    if self.choices.is_empty() {
+                        self.stop_all_audio();
+                        self.wait = WaitState::End;
+                    } else {
+                        if self.external_map.is_some() {
+                            self.play_bgm("bgm021", true, 1.0, 0.0, None).await;
+                        }
+                        self.wait = WaitState::Choice;
+                    }
+                    return Ok(true);
+                } else if command.is_choice_option() {
                     let label = command.string("label").map(str::to_owned);
                     let file = command.string("file").map(str::to_owned);
                     let choice_index = self.pending_choices.len();
-                    let caption =
+                    let localized_caption =
                         self.choice_caption(choice_index, label.as_deref(), file.as_deref());
+                    let caption = choice_option_caption(&command, localized_caption);
                     self.pending_choices.push(Choice {
                         text: caption,
                         target_file: file,
@@ -539,7 +606,7 @@ impl Engine {
             }
             "msgoff" => self.message_visible = false,
             "msgon" => self.message_visible = true,
-            "return" | "title" => {
+            "return" | "title" | "タイトル" => {
                 self.stop_all_audio();
                 self.wait = WaitState::End;
                 return Ok(true);
@@ -557,13 +624,88 @@ impl Engine {
             &warning.key,
         ) {
             eprintln!(
-                "[WARN] unsupported runtime feature: script={:?} block={} command={}: {}",
+                "[WARN] game={:?} unsupported runtime feature: script={:?} block={} command={}: {}",
+                self.assets.config().game_title,
                 self.script_name,
                 self.position.block + 1,
                 self.position.command,
                 warning.message
             );
         }
+    }
+
+    pub(super) async fn activate_key_skip(&mut self) -> Result<()> {
+        let Some(target) = self.key_skip_target.take() else {
+            return Ok(());
+        };
+        self.wait = WaitState::None;
+        if let Some(file) = target.file {
+            self.switch_script(&file, target.label.as_deref()).await?;
+        } else if let Some(label) = target.label {
+            self.jump_label(&label);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn apply_brand_logo_command(&mut self, command: &Command) -> Result<bool> {
+        if let Some(mode) = command.string("mode") {
+            let texture = self.resolve_image(mode, ":bg/");
+            if texture.is_none() {
+                self.status = format!("Brand-logo base asset not found: {mode}");
+            }
+            self.brand_logo = Some(BrandLogoState {
+                texture,
+                wait_milliseconds: command.number("wait").unwrap_or(2_500.0).max(0.0),
+            });
+            let milliseconds = command.number("time").unwrap_or(1_000.0).max(0.0);
+            if !self.skip && milliseconds > 0.0 {
+                self.wait = WaitState::Timed(get_time() + milliseconds / 1000.0);
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let Some(file) = command.string("file") else {
+            self.brand_logo = None;
+            return Ok(false);
+        };
+        let system_voice_playing = if let Some(group) = command.string("sysvo") {
+            self.play_system_voice(group).await
+        } else {
+            false
+        };
+        let movie_mode = command.integer("movie").unwrap_or(0);
+        if movie_mode != 0 {
+            let preferred_extension = (movie_mode == 2).then_some("ogv");
+            if self
+                .play_movie_with_extension(file, preferred_extension, system_voice_playing)
+                .await
+                && self.key_skip_target.is_some()
+            {
+                self.activate_key_skip().await?;
+            }
+            return Ok(false);
+        }
+
+        let key = self.assets.config().ui_asset("ja", file);
+        if !self.assets.contains(&key) {
+            self.status = format!("Brand-logo asset not found: {key}");
+            self.warn_unsupported(command);
+            return Ok(false);
+        }
+        let wait_milliseconds = self
+            .brand_logo
+            .as_ref()
+            .map_or(2_500.0, |state| state.wait_milliseconds);
+        self.brand_logo = Some(BrandLogoState {
+            texture: Some(key),
+            wait_milliseconds,
+        });
+        if !self.skip && wait_milliseconds > 0.0 {
+            self.wait = WaitState::Timed(get_time() + wait_milliseconds / 1000.0);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn apply_background_command(&mut self, command: &Command) -> bool {
@@ -576,7 +718,10 @@ impl Engine {
             .is_none()
             .then(|| self.resolve_image_animation(file, path))
             .flatten();
-        if image.is_none() && animation.is_none() {
+        let composite = (image.is_none() && animation.is_none())
+            .then(|| self.resolve_image_composite(file, path))
+            .flatten();
+        if image.is_none() && animation.is_none() && composite.is_none() {
             // A missing asset must not erase either the displayed or pending scene.
             self.status = format!("Background asset not found: {path}{file}");
             self.warn_unsupported(command);
@@ -594,11 +739,17 @@ impl Engine {
                 layer.animation_frames = animation.frames;
                 layer.animation_frame_seconds = animation.frame_seconds;
             }
+            if let Some(composite) = composite {
+                attach_image_composite(&mut layer, command, composite);
+            }
             apply_background_layer_to(&mut scene.background_layers, layer);
         } else if let Some(mut layer) = base_background_layer_from_command(command, self.skip) {
             if let Some(animation) = animation {
                 layer.animation_frames = animation.frames;
                 layer.animation_frame_seconds = animation.frame_seconds;
+            }
+            if let Some(composite) = composite {
+                attach_image_composite(&mut layer, command, composite);
             }
             scene.background = None;
             scene.base_background_layer = Some(layer);
@@ -680,8 +831,11 @@ impl Engine {
         };
         if command.integer("id").unwrap_or(-1) < 0 {
             scene.background_layers.clear();
+            self.background_layer_animations.clear();
         } else if let Some(id) = command.integer("id") {
             scene.background_layers.retain(|layer| layer.id != id);
+            self.background_layer_animations
+                .retain(|animation| animation.id != id);
         }
         self.finish_image_mutation(scene, source);
     }
@@ -704,6 +858,39 @@ impl Engine {
         let duration = foreground_animation_duration(action, segment_time) / 1000.0;
         self.layer_animations.retain(|animation| animation.id != id);
         self.layer_animations.push(LayerAnimation {
+            id,
+            action: action.to_owned(),
+            started: get_time(),
+            duration,
+            size: command.number("size").unwrap_or(default_size) as f32,
+        });
+    }
+
+    pub(super) fn start_background_animation(&mut self, command: &Command) {
+        let id = command.integer("id").unwrap_or(0);
+        let level = command.number("lv").map(|level| level as f32);
+        if !self
+            .background_layers
+            .iter()
+            .any(|layer| layer.id == id && level.is_none_or(|level| layer.level == level))
+        {
+            return;
+        }
+        let action = command.string("act").unwrap_or("quake");
+        if matches!(action, "停止" | "stopact") {
+            self.background_layer_animations
+                .retain(|animation| animation.id != id);
+            return;
+        }
+        let Some((default_time, default_size)) = foreground_animation_defaults(action) else {
+            self.warn_unsupported(command);
+            return;
+        };
+        let segment_time = command.number("time").unwrap_or(default_time).max(1.0);
+        let duration = foreground_animation_duration(action, segment_time) / 1000.0;
+        self.background_layer_animations
+            .retain(|animation| animation.id != id);
+        self.background_layer_animations.push(LayerAnimation {
             id,
             action: action.to_owned(),
             started: get_time(),
@@ -785,6 +972,11 @@ impl Engine {
         self.framed_foregrounds = scene.framed_foregrounds;
         self.layer_animations.retain(|animation| {
             self.foregrounds
+                .iter()
+                .any(|layer| layer.id == animation.id)
+        });
+        self.background_layer_animations.retain(|animation| {
+            self.background_layers
                 .iter()
                 .any(|layer| layer.id == animation.id)
         });
@@ -949,6 +1141,9 @@ impl Engine {
         self.choices.clear();
         self.focused_choice = None;
         self.choice_mouse_position = None;
+        if self.external_map.take().is_some() {
+            self.stop_bgm_faded(1_000.0);
+        }
         self.wait = WaitState::None;
         let resolution = resolve_choice(&choice);
         if let Some(expression) = resolution.expression.as_deref()
@@ -975,14 +1170,9 @@ impl Engine {
         label: Option<&str>,
         file: Option<&str>,
     ) -> String {
-        let language = self
-            .script
-            .blocks
-            .get(self.position.block)
-            .and_then(|block| block.language_key.as_deref());
         if let Some(caption) = self
             .script
-            .choices_for_key(language)
+            .choices_for_block(self.position.block)
             .and_then(|choices| choices.get(choice_index))
         {
             return caption.clone();
@@ -1008,7 +1198,11 @@ impl Engine {
     pub(super) async fn switch_script(&mut self, file: &str, label: Option<&str>) -> Result<()> {
         self.focused_choice = None;
         self.choice_mouse_position = None;
-        let name = normalize_script_name(file);
+        self.external_map = None;
+        self.external_link_button = None;
+        self.key_skip_target = None;
+        self.brand_logo = None;
+        let name = normalize_script_name(&self.assets, file);
         self.script = load_script(&self.assets, &name)?;
         self.script_name = name;
         self.position = Position::default();
@@ -1018,6 +1212,72 @@ impl Engine {
         self.schedule_current_script_preload();
         Ok(())
     }
+}
+
+pub(super) fn key_skip_target(command: &Command) -> Option<KeySkipTarget> {
+    Some(KeySkipTarget {
+        key: command.string("key")?.to_owned(),
+        file: command.string("file").map(str::to_owned),
+        label: command.string("label").map(str::to_owned),
+    })
+}
+
+fn key_skip_input_pressed(target: Option<&KeySkipTarget>) -> bool {
+    let Some(target) = target else {
+        return false;
+    };
+    match target.key.as_str() {
+        "MWCLICK" => {
+            is_mouse_button_pressed(MouseButton::Left)
+                || is_mouse_button_pressed(MouseButton::Right)
+                || is_key_pressed(KeyCode::Enter)
+                || is_key_pressed(KeyCode::Escape)
+                || is_key_pressed(KeyCode::Space)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn external_link_button(command: &Command) -> Option<ExternalLinkButton> {
+    let url = command.string("url")?.trim();
+    let mut coordinates = command
+        .string("clip")?
+        .split(',')
+        .map(|value| value.trim().parse::<f32>());
+    let x = coordinates.next()?.ok()?;
+    let y = coordinates.next()?.ok()?;
+    let width = coordinates.next()?.ok()?;
+    let height = coordinates.next()?.ok()?;
+    if coordinates.next().is_some() || url.is_empty() || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(ExternalLinkButton {
+        rect: Rect::new(x, y, width, height),
+        url: url.to_owned(),
+    })
+}
+
+fn open_external_url(url: &str) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = std::process::Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    command.spawn().context("spawning the system URL handler")?;
+    Ok(())
 }
 
 pub(super) fn image_command_is_synchronous(command: &Command) -> bool {

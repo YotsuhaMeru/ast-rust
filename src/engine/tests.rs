@@ -1,80 +1,132 @@
 use super::{
     AudioGainTween, BgmPlayback, Choice, ChoiceDestination, ChoiceResolution, EffectPlayback,
-    FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation, SaveData, SceneSnapshot,
-    TransitionInput, auto_choice_number, choice_by_number,
+    ExternalMapMarker, FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation, SaveData,
+    SceneSnapshot, TransitionInput, auto_choice_number, choice_by_number, choice_option_caption,
+    external_map_content,
     graphics::{
         image_animation_descriptor, image_base_path, image_candidates, parse_image_animation,
-        png_position,
+        parse_image_composite, png_position,
     },
     loop_voice_effective_gain,
-    media::{resolve_movie_path, staff_roll_duration},
-    move_choice_focus,
+    media::{resolve_movie_path, resolve_movie_path_with_extension, staff_roll_duration},
+    move_choice_focus, move_external_map_focus,
     preload::script_preload_assets,
+    render::{TRANSITION_MASK_FRAGMENT, TRANSITION_MASK_VERTEX, external_map_button_source_y},
     resolve_choice,
     runtime::{
         background_command_is_synchronous, background_transition_duration,
         background_transition_post_wait, commit_pending_scene, commit_pending_scene_for_wait,
-        finish_scene_mutation, foreground_animation_defaults, foreground_animation_duration,
-        foreground_changes_scene_composition, image_command_is_synchronous,
-        milliseconds_to_seconds, rule_mask_alpha, transition_duration, transition_input,
-        transition_post_wait, transition_progress, transition_rule_name,
+        external_link_button, finish_scene_mutation, foreground_animation_defaults,
+        foreground_animation_duration, foreground_changes_scene_composition,
+        image_command_is_synchronous, key_skip_target, milliseconds_to_seconds, rule_mask_alpha,
+        transition_duration, transition_input, transition_post_wait, transition_progress,
+        transition_rule_name,
     },
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, background_layer_from_command,
-        base_background_layer_from_command, evaluate_flag_condition, evaluate_flag_expression,
-        foreground_changes_composition, frame_center_x, framed_foreground_from_command,
-        framed_foreground_offset, image_layer_transform_at, layer_animation_offset,
-        message_portrait_file, message_portrait_path, parse_hex_color, unsupported_warning,
-        warning_is_new,
+        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_composite,
+        background_layer_from_command, base_background_layer_from_command, evaluate_flag_condition,
+        evaluate_flag_expression, foreground_changes_composition, frame_center_x,
+        framed_foreground_from_command, framed_foreground_offset, image_layer_transform_at,
+        layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
+        unsupported_warning, warning_is_new,
     },
 };
 use crate::{
     assets::AssetSource,
     ast::Command,
+    config::GameConfig,
     parser::{Table, Value, parse_document},
 };
 use std::collections::{HashMap, HashSet};
 
 #[test]
 fn resolves_nested_artemis_image_paths() {
-    assert_eq!(image_base_path(":ev/ev_asu_04/"), "image/ev/ev_asu_04");
-    assert_eq!(image_base_path(":sd/sd_com_01/"), "image/sd/sd_com_01");
-    assert_eq!(image_base_path(":fg/"), "image/fg");
-    assert_eq!(image_base_path(":fa/hiy/fa/"), "image/fg/hiy/fa");
-    assert_eq!(image_base_path(":sys/"), "image/sys");
-    assert_eq!(image_base_path(":ani/"), "image/anime");
-    assert_eq!(image_base_path(":ani/effect/"), "image/anime/effect");
-    assert_eq!(image_base_path(":fgf/"), "image/sys");
-    assert_eq!(image_base_path(":hev/route/"), "image/evmask/route");
-    assert_eq!(image_base_path(":rule/"), "image/rule");
-    assert_eq!(image_base_path(":mask/"), "image/mask");
-    assert_eq!(image_base_path(":line/"), "image/line");
+    let config = GameConfig::default();
     assert_eq!(
-        image_animation_descriptor("line2", ":ani/"),
+        image_base_path(&config, ":ev/ev_asu_04/"),
+        "image/ev/ev_asu_04"
+    );
+    assert_eq!(
+        image_base_path(&config, ":sd/sd_com_01/"),
+        "image/sd/sd_com_01"
+    );
+    assert_eq!(image_base_path(&config, ":fg/"), "image/fg");
+    assert_eq!(image_base_path(&config, ":fa/hiy/fa/"), "image/fg/hiy/fa");
+    assert_eq!(image_base_path(&config, ":sys/"), "image/sys");
+    assert_eq!(image_base_path(&config, ":ani/"), "image/anime");
+    assert_eq!(
+        image_base_path(&config, ":ani/effect/"),
+        "image/anime/effect"
+    );
+    assert_eq!(image_base_path(&config, ":fgf/"), "image/sys");
+    assert_eq!(
+        image_base_path(&config, ":hev/route/"),
+        "image/evmask/route"
+    );
+    assert_eq!(image_base_path(&config, ":rule/"), "image/rule");
+    assert_eq!(image_base_path(&config, ":mask/"), "image/mask");
+    assert_eq!(image_base_path(&config, ":line/"), "image/line");
+    assert_eq!(
+        image_animation_descriptor(&config, "line2", ":ani/"),
         "image/anime/line2.ipt"
     );
 }
 
 #[test]
 fn resolves_image_names_with_extensions_and_embedded_paths() {
+    let config = GameConfig::default();
     assert_eq!(
-        image_candidates("bg001.png", ":bg/"),
+        image_candidates(&config, "bg001.png", ":bg/"),
         ["image/bg/bg001.png", "image/bg001.png"]
     );
     assert_eq!(
-        image_candidates("image/ev/ev_com_01/event.png", ":bg/"),
+        image_candidates(&config, "image/ev/ev_com_01/event.png", ":bg/"),
         [
             "image/bg/image/ev/ev_com_01/event.png",
             "image/ev/ev_com_01/event.png"
         ]
     );
     assert_eq!(
-        image_candidates("ev\\ev_com_01\\event", ":bg/"),
+        image_candidates(&config, "ev\\ev_com_01\\event", ":bg/"),
         [
             "image/bg/ev/ev_com_01/event.png",
             "image/ev/ev_com_01/event.png"
         ]
+    );
+}
+
+#[test]
+fn resolves_raspberry_image_layout_from_table() {
+    let config = GameConfig::from_table_source(
+        r#"init={
+            system={image_path="image/hd/",fg_ext=".png"},
+            mpath={image={bg="bg",fa="face",ani="anime"}}
+        }"#,
+        "raspberry-test.tbl",
+    )
+    .unwrap();
+
+    assert_eq!(image_base_path(&config, ":bg/"), "image/hd/bg");
+    assert_eq!(
+        image_base_path(&config, ":fa/hiy/fa/"),
+        "image/hd/face/hiy/fa"
+    );
+    assert_eq!(
+        image_candidates(&config, "bg001.png", ":bg/"),
+        ["image/hd/bg/bg001.png", "image/hd/bg001.png"]
+    );
+    assert_eq!(
+        image_candidates(&config, "tmn_nob0200", ":fa/mina/fa/"),
+        [
+            "image/hd/face/mina/fa/tmn_nob0200.png",
+            "image/hd/face/mina/tmn_nob0200.png",
+            "image/hd/tmn_nob0200.png"
+        ]
+    );
+    assert_eq!(
+        image_animation_descriptor(&config, "line2", ":ani/"),
+        "image/hd/anime/line2.ipt"
     );
 }
 
@@ -152,6 +204,42 @@ fn background_command(source: &str) -> Command {
     }
 }
 
+#[test]
+fn parses_raspberry_external_link_button() {
+    let command = background_command(
+        r#"{{"addbtn",clip="880,620,400,100",url="http://madosoft.net/raspberry/"}}"#,
+    );
+    let button = external_link_button(&command).unwrap();
+
+    assert_eq!(
+        button.rect,
+        macroquad::prelude::Rect::new(880.0, 620.0, 400.0, 100.0)
+    );
+    assert_eq!(button.url, "http://madosoft.net/raspberry/");
+}
+
+#[test]
+fn external_link_button_clear_and_invalid_regions_are_absent() {
+    assert!(external_link_button(&background_command(r#"{{"addbtn"}}"#)).is_none());
+    assert!(
+        external_link_button(&background_command(
+            r#"{{"addbtn",clip="880,620,-1,100",url="https://example.com"}}"#,
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn parses_and_clears_raspberry_key_skip_target() {
+    let command = background_command(r#"{{"keyskip",key="MWCLICK",label="label_skip"}}"#);
+    let target = key_skip_target(&command).unwrap();
+
+    assert_eq!(target.key, "MWCLICK");
+    assert_eq!(target.file, None);
+    assert_eq!(target.label.as_deref(), Some("label_skip"));
+    assert!(key_skip_target(&background_command(r#"{{"keyskip"}}"#)).is_none());
+}
+
 fn empty_scene(background: &str) -> SceneSnapshot {
     SceneSnapshot {
         background: Some(background.to_owned()),
@@ -214,6 +302,7 @@ fn buffered_image_composition_stays_hidden_until_transition_commit() {
     visible.foregrounds.push(Layer {
         id: 20,
         character: Some("old".to_owned()),
+        position_group: String::new(),
         file: "old_fg".to_owned(),
         face: None,
         path: ":fg/".to_owned(),
@@ -330,6 +419,18 @@ fn rule_transition_reveals_black_to_white_with_vague_boundary() {
 }
 
 #[test]
+fn rule_transition_masks_destination_layers_in_stage_space() {
+    assert!(TRANSITION_MASK_VERTEX.contains("rule_uv = position.xy / vec2(1280.0, 720.0);"));
+    assert!(TRANSITION_MASK_VERTEX.contains("color = color0 / 255.0;"));
+    assert!(TRANSITION_MASK_FRAGMENT.contains("texture2D(Texture, uv) * color"));
+    assert!(TRANSITION_MASK_FRAGMENT.contains("uniform sampler2D RuleMask;"));
+    assert!(TRANSITION_MASK_FRAGMENT.contains("texture2D(RuleMask, rule_uv).r"));
+    assert!(TRANSITION_MASK_FRAGMENT.contains("vec4(destination.rgb, destination.a * mask)"));
+    assert!(!TRANSITION_MASK_FRAGMENT.contains("_ScreenTexture"));
+    assert!(!TRANSITION_MASK_FRAGMENT.contains("sampler2D Destination"));
+}
+
+#[test]
 fn synchronous_image_composition_is_installed_immediately() {
     let mut visible = empty_scene("old_bg");
     let original = visible.clone();
@@ -387,6 +488,7 @@ fn id_background_command_creates_overlay_layer_like_artemis() {
             animation_frames: Vec::new(),
             animation_frame_seconds: 0.0,
             animation_started: 0.0,
+            composite_pieces: Vec::new(),
         }
     );
 }
@@ -410,6 +512,7 @@ fn background_overlay_replaces_layer_with_same_id() {
         animation_frames: Vec::new(),
         animation_frame_seconds: 0.0,
         animation_started: 0.0,
+        composite_pieces: Vec::new(),
     }];
     let replacement = background_layer_from_command(&background_command(
         r#"{{"bg",file="cinema01",id=5,path=":sys/",alpha=192}}"#,
@@ -524,6 +627,101 @@ fn old_save_without_background_tween_fields_remains_deserializable() {
 }
 
 #[test]
+fn parses_and_attaches_artemis_cut_image_composite() {
+    let source = r#"ipt = {
+        mode = "cut",
+        base = {"zbg_90_1a", x=-640, y=-360, w=2560, h=1440, ax=1280, ay=720},
+        {id=1, file="zbg_90_1a_01", x=0, y=0},
+        {id=2, file="zbg_90_1a_02", x=2048, y=0},
+    }"#;
+    let composite = parse_image_composite(source).unwrap();
+    assert_eq!((composite.base_x, composite.base_y), (-640.0, -360.0));
+    assert_eq!((composite.anchor_x, composite.anchor_y), (1280.0, 720.0));
+    assert_eq!(composite.pieces.len(), 2);
+    assert_eq!(composite.pieces[1].file, "zbg_90_1a_02");
+    assert_eq!(
+        (composite.pieces[1].x, composite.pieces[1].y),
+        (2048.0, 0.0)
+    );
+
+    let command = background_command(
+        r#"{{"bg",file="zbg_90_1a",path=":bg/",speed=120000,time=3000,x=-640,x2=640,y=0,y2=0}}"#,
+    );
+    let mut layer = base_background_layer_from_command(&command, false).unwrap();
+    attach_image_composite(&mut layer, &command, composite);
+    assert_eq!((layer.base_x, layer.base_y), (-640.0, -360.0));
+    assert_eq!((layer.anchor_x, layer.anchor_y), (1280.0, 720.0));
+    assert_eq!(layer.composite_pieces.len(), 2);
+
+    let override_command =
+        background_command(r#"{{"bg",file="zbg_90_1a",bx=-10,by=-20,ax=100,ay=200}}"#);
+    let mut override_layer = base_background_layer_from_command(&override_command, false).unwrap();
+    attach_image_composite(
+        &mut override_layer,
+        &override_command,
+        parse_image_composite(source).unwrap(),
+    );
+    assert_eq!(
+        (override_layer.base_x, override_layer.base_y),
+        (-10.0, -20.0)
+    );
+    assert_eq!(
+        (override_layer.anchor_x, override_layer.anchor_y),
+        (100.0, 200.0)
+    );
+}
+
+#[test]
+fn preloads_raspberry_cut_image_pieces() {
+    let root = std::path::Path::new("dev/unpacked_assets_raspberry");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = crate::ast::Script::load_source(
+        r#"ast={{{"bg",file="zbg_90_1a",path=":bg/"}}},text={},label={}"#,
+        "cut-preload-test",
+    )
+    .unwrap();
+
+    let preload = script_preload_assets(&assets, &script);
+    for expected in [
+        "image/hd/bg/zbg_90_1a_01.png",
+        "image/hd/bg/zbg_90_1a_02.png",
+    ] {
+        assert!(
+            preload.images.iter().any(|path| path == expected),
+            "missing {expected}"
+        );
+    }
+}
+
+#[test]
+fn preloads_raspberry_message_portrait_from_dedicated_face_directory() {
+    let root = std::path::Path::new("dev/unpacked_assets_raspberry");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = crate::ast::Script::load_source(
+        r#"ast={{{"fg",ch="みなと",file="tmn_z1b0200",face="b0023",mode=1,path=":fg/mina/z1/"}}},text={},label={}"#,
+        "portrait-preload-test",
+    )
+    .unwrap();
+
+    let preload = script_preload_assets(&assets, &script);
+    for expected in [
+        "image/hd/face/mina/tmn_nob0200.png",
+        "image/hd/face/mina/b0023.png",
+    ] {
+        assert!(
+            preload.images.iter().any(|path| path == expected),
+            "missing {expected}"
+        );
+    }
+}
+
+#[test]
 fn parses_and_cycles_artemis_full_image_animation() {
     let source = r#"ipt = {
         mode = "anime_full",
@@ -557,6 +755,7 @@ fn mode_one_creates_message_portrait_without_stage_layer() {
     let mut foregrounds = vec![Layer {
         id: 20,
         character: Some("妃愛".to_owned()),
+        position_group: String::new(),
         file: "old_stage_portrait".to_owned(),
         face: None,
         path: ":fg/hiy/no/".to_owned(),
@@ -577,7 +776,7 @@ fn mode_one_creates_message_portrait_without_stage_layer() {
 #[test]
 fn mode_three_creates_both_stage_layer_and_message_portrait() {
     let command = foreground_command(
-        r#"{{"fg",ch="あすみ",file="asu_z1a0210",face="a0035",id=9,mode=3,path=":fg/asu/z1/"}}"#,
+        r#"{{"fg",ch="あすみ",file="asu_z1a0210",face="a0035",head="tmn_z1b",id=9,mode=3,path=":fg/asu/z1/"}}"#,
     );
     let mut foregrounds = Vec::<Layer>::new();
     let mut portraits = HashMap::new();
@@ -587,6 +786,7 @@ fn mode_three_creates_both_stage_layer_and_message_portrait() {
     assert_eq!(foregrounds.len(), 1);
     assert_eq!(foregrounds[0].file, "asu_z1a0210");
     assert_eq!(foregrounds[0].character.as_deref(), Some("あすみ"));
+    assert_eq!(foregrounds[0].position_group, "tmn_z1b");
     let portrait = portraits.get("あすみ").unwrap();
     assert_eq!(portrait.file, "asu_noa0210");
     assert_eq!(portrait.path, ":fa/asu/fa/");
@@ -597,6 +797,7 @@ fn foreground_type_replacement_does_not_change_composition() {
     let existing = Layer {
         id: 13,
         character: Some("あすみ".to_owned()),
+        position_group: String::new(),
         file: "asu_z1a0500".to_owned(),
         face: Some("a0002".to_owned()),
         path: ":fg/asu/z1/".to_owned(),
@@ -658,6 +859,7 @@ fn framed_foreground_face_replacement_is_not_a_composition_change() {
         foreground: Some(Layer {
             id: 13,
             character: Some("妃愛".to_owned()),
+            position_group: String::new(),
             file: "hiy_z1a0500".to_owned(),
             face: Some("a0010".to_owned()),
             path: ":fg/hiy/z1/".to_owned(),
@@ -831,6 +1033,7 @@ fn evaluates_supported_numeric_flag_expressions() {
     assert!(evaluate_flag_expression(&mut flags, "f.hiy = f.hiy + 1"));
     assert!(evaluate_flag_expression(&mut flags, "f.kyo22=1"));
     assert!(evaluate_flag_expression(&mut flags, "g.asu=1"));
+    assert!(!evaluate_flag_expression(&mut flags, "s.windows=0"));
     assert_eq!(flags.get("f.hiy"), Some(&2.0));
     assert_eq!(flags.get("f.kyo22"), Some(&1.0));
     assert_eq!(flags.get("g.asu"), Some(&1.0));
@@ -844,6 +1047,8 @@ fn evaluates_artemis_route_conditions() {
         ("f.hiy".to_owned(), 1.0),
         ("f.kan".to_owned(), 2.0),
         ("f.select_kyotu_25".to_owned(), 1.0),
+        ("s.windows".to_owned(), 1.0),
+        ("s.android".to_owned(), 0.0),
     ]);
 
     assert!(evaluate_flag_condition(&flags, "f.hiy>=1"));
@@ -852,6 +1057,9 @@ fn evaluates_artemis_route_conditions() {
         "f.kan>=2&&f.select_kyotu_25==1"
     ));
     assert!(evaluate_flag_condition(&flags, "f.missing==0"));
+    assert!(evaluate_flag_condition(&flags, "s.windows==1"));
+    assert!(evaluate_flag_condition(&flags, "s.android==0"));
+    assert!(evaluate_flag_condition(&flags, "s.trial==0"));
     assert!(evaluate_flag_condition(&flags, "f.hiy==3||f.kan>=2"));
     assert!(!evaluate_flag_condition(&flags, "f.hiy==3"));
     assert!(!evaluate_flag_condition(&flags, "danger()"));
@@ -871,6 +1079,133 @@ fn test_choice(
         condition: None,
         number,
     }
+}
+
+#[test]
+fn raspberry_direct_choice_text_is_used_as_the_visible_caption() {
+    let choice_command = |source: &str| {
+        let root = parse_document(source).unwrap();
+        Command {
+            name: "select".to_owned(),
+            arguments: match &root.array[0] {
+                Value::Table(table) => table.clone(),
+                _ => panic!("expected command table"),
+            },
+        }
+    };
+    let direct = choice_command(r#"{{"select",label="min1",text="うっちゃる"}}"#);
+    let localized = choice_command(r#"{{"select",label="select01",text="select"}}"#);
+
+    assert!(direct.is_choice_option());
+    assert_eq!(
+        choice_option_caption(&direct, "localized fallback".to_owned()),
+        "うっちゃる"
+    );
+    assert_eq!(
+        choice_option_caption(&localized, "ローカライズ済み".to_owned()),
+        "ローカライズ済み"
+    );
+}
+
+#[test]
+fn raspberry_external_map_choices_follow_native_progress_flags() {
+    let initial = external_map_content(&HashMap::new()).0;
+    assert_eq!(initial.len(), 4);
+    assert_eq!(initial[0].text, "瑠莉");
+    assert_eq!(initial[0].target_file.as_deref(), Some("瑠莉-01"));
+    assert_eq!(initial[0].expression.as_deref(), Some("f.ruri=1"));
+    assert_eq!(initial[3].target_file.as_deref(), Some("みなと-01"));
+
+    let progressed = external_map_content(&HashMap::from([
+        ("f.ruri".to_owned(), 1.0),
+        ("f.miko".to_owned(), 2.0),
+        ("f.yuu_".to_owned(), -1.0),
+    ]))
+    .0;
+    assert_eq!(progressed.len(), 3);
+    assert_eq!(progressed[0].target_file.as_deref(), Some("瑠莉-02"));
+    assert_eq!(progressed[0].expression.as_deref(), Some("f.ruri=2"));
+    assert_eq!(progressed[1].target_file.as_deref(), Some("美琴-04"));
+    assert_eq!(progressed[1].expression.as_deref(), Some("f.miko=-1"));
+    assert_eq!(progressed[2].text, "みなと");
+    assert_eq!(progressed[2].number, 3);
+}
+
+#[test]
+fn raspberry_external_map_button_clips_use_native_vertical_states() {
+    assert_eq!(external_map_button_source_y(true, false), 0.0);
+    assert_eq!(external_map_button_source_y(true, true), 88.0);
+    assert_eq!(external_map_button_source_y(false, false), 176.0);
+    assert_eq!(external_map_button_source_y(false, true), 176.0);
+}
+
+#[test]
+fn raspberry_external_map_markers_follow_native_eight_location_table() {
+    let (_, initial) = external_map_content(&HashMap::new());
+    assert_eq!(
+        initial
+            .iter()
+            .map(|marker| (marker.route_index, marker.location))
+            .collect::<Vec<_>>(),
+        [(0, 1), (1, 2), (2, 4), (3, 8)]
+    );
+
+    let (_, progressed) = external_map_content(&HashMap::from([
+        ("f.ruri".to_owned(), 2.0),
+        ("f.miko".to_owned(), 1.0),
+        ("f.yuu_".to_owned(), 2.0),
+        ("f.mina".to_owned(), 1.0),
+    ]));
+    assert_eq!(
+        progressed
+            .iter()
+            .map(|marker| (marker.route_index, marker.location))
+            .collect::<Vec<_>>(),
+        [(0, 5), (1, 6), (2, 3), (3, 8)]
+    );
+}
+
+#[test]
+fn raspberry_external_map_keyboard_focus_uses_native_location_links() {
+    let markers = [
+        ExternalMapMarker {
+            choice_index: 0,
+            route_index: 0,
+            location: 1,
+        },
+        ExternalMapMarker {
+            choice_index: 1,
+            route_index: 1,
+            location: 2,
+        },
+        ExternalMapMarker {
+            choice_index: 2,
+            route_index: 2,
+            location: 4,
+        },
+        ExternalMapMarker {
+            choice_index: 3,
+            route_index: 3,
+            location: 8,
+        },
+    ];
+    assert_eq!(move_external_map_focus(None, &markers, 1), Some(2));
+    assert_eq!(move_external_map_focus(Some(2), &markers, 1), Some(1));
+    assert_eq!(move_external_map_focus(Some(1), &markers, -1), Some(2));
+    assert_eq!(move_external_map_focus(Some(0), &markers, -1), Some(3));
+    assert_eq!(move_external_map_focus(None, &[], 1), None);
+}
+
+#[test]
+fn raspberry_external_map_ends_after_all_routes_are_exhausted() {
+    let flags = HashMap::from([
+        ("f.ruri".to_owned(), -1.0),
+        ("f.miko".to_owned(), -1.0),
+        ("f.yuu_".to_owned(), -1.0),
+        ("f.mina".to_owned(), -1.0),
+    ]);
+
+    assert!(external_map_content(&flags).0.is_empty());
 }
 
 #[test]
@@ -1073,6 +1408,43 @@ fn collects_images_and_runtime_audio_from_current_script() {
 }
 
 #[test]
+fn collects_raspberry_brand_logo_images_from_table_ui_layout() {
+    let root = std::path::Path::new("dev/unpacked_assets_raspberry");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = crate::engine::script::load_script(&assets, "brandlogo").unwrap();
+
+    let preload = script_preload_assets(&assets, &script);
+
+    for expected in [
+        "pc/uija/sys_warning_bg.png",
+        "pc/uija/sys_warning_bgtr.png",
+        "pc/uija/logo01.png",
+        "pc/uija/logo02.png",
+    ] {
+        assert!(
+            preload.images.iter().any(|path| path == expected),
+            "missing {expected}"
+        );
+    }
+    for expected in [
+        "sound/ogg/sysse/vo/sys_rur_0001.ogg",
+        "sound/ogg/sysse/vo/sys_mik_0001.ogg",
+        "sound/ogg/sysse/vo/sys_you_0001.ogg",
+        "sound/ogg/sysse/vo/sys_min_0001.ogg",
+    ] {
+        assert!(
+            preload.sounds.iter().any(|path| path == expected),
+            "missing {expected}"
+        );
+    }
+    assert!(preload.images.iter().all(|path| assets.contains(path)));
+    assert!(preload.sounds.iter().all(|path| assets.contains(path)));
+}
+
+#[test]
 fn resolves_opening_movie_alias_from_selected_games_movie_directory() {
     let root = std::env::temp_dir().join(format!(
         "artemis-movie-path-test-{}-{:?}",
@@ -1089,6 +1461,38 @@ fn resolves_opening_movie_alias_from_selected_games_movie_directory() {
     let assets = AssetSource::open_with_external_root(&assets_root, game_root).unwrap();
 
     assert_eq!(resolve_movie_path(&assets, "op").unwrap(), movie_path);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolves_raspberry_movie_from_table_layout() {
+    let root = std::env::temp_dir().join(format!(
+        "artemis-raspberry-movie-path-test-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let assets_root = root.join("dev/unpacked_assets_raspberry");
+    let table_path = assets_root.join("system/table/list_windows.tbl");
+    let game_root = root.join("gamepfs/raspberry");
+    let movie_path = game_root.join("movie/trial.wmv");
+    let ogv_movie_path = game_root.join("movie/trial.ogv");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(table_path.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(movie_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &table_path,
+        r#"init={system={movie_path="movie/",movie_ext=".wmv"}}"#,
+    )
+    .unwrap();
+    std::fs::write(&movie_path, []).unwrap();
+    std::fs::write(&ogv_movie_path, []).unwrap();
+    let assets = AssetSource::open_with_external_root(&assets_root, game_root).unwrap();
+
+    assert_eq!(resolve_movie_path(&assets, "trial").unwrap(), movie_path);
+    assert_eq!(
+        resolve_movie_path_with_extension(&assets, "trial", Some("ogv")).unwrap(),
+        ogv_movie_path
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

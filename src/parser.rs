@@ -69,6 +69,27 @@ pub fn parse_document(source: &str) -> Result<Table> {
     }
 }
 
+pub fn parse_named_table(source: &str, target: &str) -> Result<Option<Table>> {
+    let mut parser = Parser::new(source.trim_start_matches('\u{feff}'));
+    loop {
+        parser.skip_trivia();
+        if parser.peek_char().is_none() {
+            return Ok(None);
+        }
+        let name = parser.parse_identifier()?;
+        parser.skip_trivia();
+        parser.expect('=')?;
+        parser.skip_trivia();
+        let value = parser.parse_value()?;
+        if name == target {
+            return match value {
+                Value::Table(table) => Ok(Some(table)),
+                _ => bail!("named document value {target:?} must be a table"),
+            };
+        }
+    }
+}
+
 struct Parser<'a> {
     source: &'a str,
     position: usize,
@@ -276,6 +297,20 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_named_table_after_an_earlier_assignment() {
+        let source = r#"init={game_title="Raspberry"} csv={sysse={brand={id=1,"voice"}}}"#;
+        let csv = parse_named_table(source, "csv").unwrap().unwrap();
+
+        assert_eq!(
+            csv.table("sysse")
+                .and_then(|sysse| sysse.table("brand"))
+                .and_then(|brand| brand.array.first()),
+            Some(&Value::String("voice".to_owned()))
+        );
+        assert!(parse_named_table(source, "missing").unwrap().is_none());
+    }
 
     #[test]
     fn parses_artemis_style_document() {

@@ -1,5 +1,6 @@
 mod assets;
 mod ast;
+mod config;
 mod engine;
 mod flowchart;
 mod gameselect;
@@ -82,14 +83,17 @@ async fn run() -> Result<()> {
                 })?;
         (assets, arguments.first().cloned())
     };
+    let start_script = assets.config().start_script_name();
     anyhow::ensure!(
-        assets.contains("script/gamestart.ast") || !assets.list_scripts()?.is_empty(),
+        assets.contains(&assets.config().script_asset(&start_script))
+            || !assets.list_scripts()?.is_empty(),
         "asset source contains no AST scripts: {}",
         assets.description()
     );
 
+    let font_path = assets.config().font_path.clone();
     let font = assets
-        .read("font/sourcehansans-medium.otf")
+        .read(&font_path)
         .ok()
         .and_then(|bytes| load_ttf_font_from_bytes(&bytes).ok());
 
@@ -97,7 +101,7 @@ async fn run() -> Result<()> {
     let flowchart = FlowGraph::load(&assets, &scripts).context("failed to build flowchart")?;
     let script = match explicit_script {
         Some(script) => script,
-        None => launcher(&scripts, &flowchart, font.as_ref()).await?,
+        None => launcher(&scripts, &flowchart, &start_script, font.as_ref()).await?,
     };
     Engine::load(assets, &script)?.run(font.as_ref()).await
 }
@@ -197,17 +201,22 @@ enum LauncherPage {
     Flowchart,
 }
 
-async fn launcher(scripts: &[String], graph: &FlowGraph, font: Option<&Font>) -> Result<String> {
-    anyhow::ensure!(!scripts.is_empty(), "no .ast scripts found");
+async fn launcher(
+    scripts: &[String],
+    graph: &FlowGraph,
+    start_script: &str,
+    font: Option<&Font>,
+) -> Result<String> {
+    anyhow::ensure!(!scripts.is_empty(), "no scenario scripts found");
     let mut page = LauncherPage::Scripts;
     let mut selected = scripts
         .iter()
-        .position(|name| name == "gamestart.ast")
+        .position(|name| name.eq_ignore_ascii_case(start_script))
         .unwrap_or(0);
     let mut flow_selected = graph
         .nodes
         .iter()
-        .position(|node| node.script == "gamestart.ast")
+        .position(|node| node.script.eq_ignore_ascii_case(start_script))
         .unwrap_or(0);
     let mut scroll = selected.saturating_sub(5);
     let mut flow_offset = vec2(40.0, 30.0);

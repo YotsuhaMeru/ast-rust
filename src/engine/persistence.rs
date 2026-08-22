@@ -48,6 +48,7 @@ impl Engine {
             .map(|(id, file, face)| Layer {
                 id,
                 character: None,
+                position_group: String::new(),
                 file,
                 face,
                 path: ":fg/".to_owned(),

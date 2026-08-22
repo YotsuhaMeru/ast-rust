@@ -70,7 +70,28 @@ fn image_layer_from_command(command: &Command, id: i64, skipped: bool) -> Option
         animation_frames: Vec::new(),
         animation_frame_seconds: 0.0,
         animation_started: 0.0,
+        composite_pieces: Vec::new(),
     })
+}
+
+pub(super) fn attach_image_composite(
+    layer: &mut ImageLayer,
+    command: &Command,
+    composite: ImageComposite,
+) {
+    if command.number("bx").is_none() {
+        layer.base_x = composite.base_x;
+    }
+    if command.number("by").is_none() {
+        layer.base_y = composite.base_y;
+    }
+    if command.number("ax").is_none() {
+        layer.anchor_x = composite.anchor_x;
+    }
+    if command.number("ay").is_none() {
+        layer.anchor_y = composite.anchor_y;
+    }
+    layer.composite_pieces = composite.pieces;
 }
 
 #[cfg(test)]
@@ -227,6 +248,7 @@ pub(super) fn apply_foreground_to(
     let layer = Layer {
         id,
         character,
+        position_group: command.string("head").unwrap_or_default().to_owned(),
         file: file.to_owned(),
         face: command.string("face").map(str::to_owned),
         path: command.string("path").unwrap_or(":fg/").to_owned(),
@@ -525,8 +547,15 @@ pub(super) fn parse_hex_color(value: &str) -> Color {
 }
 
 fn is_flag_name(value: &str) -> bool {
-    matches!(value.get(..2), Some("f.") | Some("g."))
-        && !value[2..].is_empty()
+    matches!(value.get(..2), Some("f.") | Some("g.")) && has_flag_identifier(value)
+}
+
+fn is_condition_variable(value: &str) -> bool {
+    matches!(value.get(..2), Some("f.") | Some("g.") | Some("s.")) && has_flag_identifier(value)
+}
+
+fn has_flag_identifier(value: &str) -> bool {
+    !value[2..].is_empty()
         && value[2..]
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
@@ -536,7 +565,7 @@ fn flag_value(flags: &HashMap<String, f64>, value: &str) -> Option<f64> {
     value
         .parse::<f64>()
         .ok()
-        .or_else(|| is_flag_name(value).then(|| flags.get(value).copied().unwrap_or(0.0)))
+        .or_else(|| is_condition_variable(value).then(|| flags.get(value).copied().unwrap_or(0.0)))
 }
 
 pub(super) fn evaluate_flag_condition(flags: &HashMap<String, f64>, expression: &str) -> bool {

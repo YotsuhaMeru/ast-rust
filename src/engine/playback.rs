@@ -1,30 +1,46 @@
 use super::*;
 
 impl Engine {
-    pub(super) async fn play_movie(&mut self, file: &str) {
-        let Some(path) = resolve_movie_path(&self.assets, file) else {
+    pub(super) async fn play_movie(&mut self, file: &str) -> bool {
+        self.play_movie_with_extension(file, None, false).await
+    }
+
+    pub(super) async fn play_movie_with_extension(
+        &mut self,
+        file: &str,
+        preferred_extension: Option<&str>,
+        preserve_voice: bool,
+    ) -> bool {
+        let Some(path) = resolve_movie_path_with_extension(&self.assets, file, preferred_extension)
+        else {
             self.status = format!("Movie asset not found: {file}");
-            return;
+            return false;
         };
-        self.stop_all_audio();
+        if preserve_voice {
+            self.stop_bgm();
+            self.stop_all_effects_faded(0.0);
+            self.stop_loop_voice_faded(None, 0.0);
+        } else {
+            self.stop_all_audio();
+        }
         self.message_visible = false;
 
         let Some(mut decoder) = spawn_movie_decoder(&path) else {
             self.status = "FFmpeg was not found; movie playback is unavailable".to_owned();
             eprintln!(
-                "[WARN] unable to start FFmpeg for movie {:?}; install FFmpeg or place ffmpeg.exe beside the runtime",
+                "[WARN] game={:?} unable to start FFmpeg for movie {:?}; install FFmpeg or place ffmpeg.exe beside the runtime",
+                self.assets.config().game_title,
                 path.display()
             );
             self.message_visible = true;
-            return;
+            return false;
         };
         let mut audio = spawn_movie_audio(&path);
         let texture =
             Texture2D::from_rgba8(STAGE_W as u16, STAGE_H as u16, &vec![0; MOVIE_FRAME_BYTES]);
         texture.set_filter(FilterMode::Linear);
         let mut received_frame = false;
-
-        loop {
+        let input_skipped = loop {
             let mut disconnected = false;
             loop {
                 match decoder.frames.try_recv() {
@@ -64,11 +80,14 @@ impl Engine {
                 || is_key_pressed(KeyCode::Enter)
                 || is_key_pressed(KeyCode::Space)
                 || is_mouse_button_pressed(MouseButton::Left);
-            if skip || (disconnected && movie_finished(&mut decoder.process)) {
-                break;
+            if skip {
+                break true;
+            }
+            if disconnected && movie_finished(&mut decoder.process) {
+                break false;
             }
             next_frame().await;
-        }
+        };
         let _ = decoder.process.kill();
         let _ = decoder.process.wait();
         if let Some(player) = audio.as_mut() {
@@ -77,6 +96,7 @@ impl Engine {
         }
         self.message_visible = true;
         self.status = "Opening movie finished".to_owned();
+        input_skipped
     }
 
     pub(super) async fn play_staff_roll(&mut self, character: &str) {
@@ -84,9 +104,9 @@ impl Engine {
             self.status = format!("Unknown staff-roll route: {character}");
             return;
         };
-        let base = "image/staff/ja";
-        let background_keys = staff_image_parts(&self.assets, base, spec.background, 2);
-        let text_keys = staff_image_parts(&self.assets, base, spec.text, 4);
+        let base = crate::config::join(&self.assets.config().image_directory("staff"), "ja");
+        let background_keys = staff_image_parts(&self.assets, &base, spec.background, 2);
+        let text_keys = staff_image_parts(&self.assets, &base, spec.text, 4);
         if background_keys.is_empty() || text_keys.is_empty() {
             self.status = format!("Staff-roll assets not found for {character}");
             return;
@@ -164,7 +184,7 @@ impl Engine {
             return;
         }
 
-        let single = format!("sound/bgm/{file}.ogg");
+        let single = self.assets.config().sound_asset("bgm", file);
         let (active_key, continuation, continue_at, active_looped) =
             if self.assets.contains(&single) {
                 let Some(key) = self.load_first_sound(std::slice::from_ref(&single)).await else {
@@ -172,8 +192,14 @@ impl Engine {
                 };
                 (key, None, None, looped)
             } else {
-                let intro = format!("sound/bgm/{file}_a.ogg");
-                let continuation_path = format!("sound/bgm/{file}_b.ogg");
+                let intro = self
+                    .assets
+                    .config()
+                    .sound_asset("bgm", &format!("{file}_a"));
+                let continuation_path = self
+                    .assets
+                    .config()
+                    .sound_asset("bgm", &format!("{file}_b"));
                 let Some(key) = self.load_first_sound(std::slice::from_ref(&intro)).await else {
                     return;
                 };
@@ -259,13 +285,67 @@ impl Engine {
         });
     }
 
+    pub(super) async fn play_system_voice(&mut self, group: &str) -> bool {
+        let candidates = self
+            .assets
+            .config()
+            .system_voice_assets(group)
+            .into_iter()
+            .filter(|key| self.assets.contains(key))
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            self.status = format!("System-voice group not found: {group}");
+            return false;
+        }
+        let index = macroquad::rand::gen_range(0, candidates.len() as i32) as usize;
+        let key = candidates[index].clone();
+
+        self.stop_voice_faded(0.0);
+        if self
+            .load_first_sound(std::slice::from_ref(&key))
+            .await
+            .is_none()
+        {
+            return false;
+        }
+        let duration = self
+            .assets
+            .read(&key)
+            .ok()
+            .and_then(|bytes| ogg_duration(&bytes));
+        let now = get_time();
+        let Some(sound) = self.sounds.get(&key) else {
+            return false;
+        };
+        let gain = 0.85;
+        play_sound(
+            sound,
+            PlaySoundParams {
+                looped: false,
+                volume: gain * self.settings.voice_volume,
+            },
+        );
+        self.voice = Some(VoicePlayback {
+            active_key: key,
+            character: None,
+            gain,
+            tween: None,
+            ends_at: duration.map(|seconds| now + seconds),
+        });
+        true
+    }
+
     pub(super) async fn play_voice(&mut self, file: &str, character: Option<&str>) {
         self.stop_voice_faded(0.0);
         let mut candidates = Vec::new();
         if let Some(character) = character {
-            candidates.push(format!("sound/vo/{character}/{file}.ogg"));
+            candidates.push(
+                self.assets
+                    .config()
+                    .sound_asset("vo", &crate::config::join(character, file)),
+            );
         }
-        candidates.push(format!("sound/vo/{file}.ogg"));
+        candidates.push(self.assets.config().sound_asset("vo", file));
         if let Some(key) = self.load_first_sound(&candidates).await {
             let duration = self
                 .assets
@@ -304,11 +384,15 @@ impl Engine {
         volume: f32,
     ) {
         self.stop_loop_voice_faded(character, 0.0);
-        let mut candidates = vec![format!("sound/bgv/{file}.ogg")];
+        let mut candidates = vec![self.assets.config().sound_asset("bgv", file)];
         if let Some(character) = character {
-            candidates.push(format!("sound/vo/{character}/{file}.ogg"));
+            candidates.push(
+                self.assets
+                    .config()
+                    .sound_asset("vo", &crate::config::join(character, file)),
+            );
         }
-        candidates.push(format!("sound/vo/{file}.ogg"));
+        candidates.push(self.assets.config().sound_asset("vo", file));
         if let Some(key) = self.load_first_sound(&candidates).await
             && let Some(sound) = self.sounds.get(&key)
         {
@@ -362,8 +446,8 @@ impl Engine {
         }
         self.stop_effect_faded(id, 0.0);
         let candidates = [
-            format!("sound/se/{file}.ogg"),
-            format!("sound/bgv/{file}.ogg"),
+            self.assets.config().sound_asset("se", file),
+            self.assets.config().sound_asset("bgv", file),
         ];
         if let Some(key) = self.load_first_sound(&candidates).await
             && let Some(sound) = self.sounds.get(&key)
