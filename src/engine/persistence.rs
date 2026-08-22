@@ -54,6 +54,8 @@ impl Engine {
                 path: ":fg/".to_owned(),
                 x: 0.0,
                 y: 0.0,
+                zoom: 1.0,
+                tween: ImageTween::default(),
             })
             .collect();
         self.framed_foregrounds = data

@@ -81,11 +81,45 @@ impl Engine {
                 .find(|animation| animation.id == layer.id)
                 .map(|animation| layer_animation_offset(animation, now))
                 .unwrap_or(Vec2::ZERO);
-            let origin = vec2(
+            let image_origin = vec2(
                 layer.base_x + x + layer.anchor_x * (1.0 - zoom),
                 layer.base_y + y + layer.anchor_y * (1.0 - zoom),
             ) + animation_offset;
             let tint = Color::new(1.0, 1.0, 1.0, alpha * layer.alpha);
+            if layer.video {
+                let Some(playback) = self.layer_videos.get_mut(&layer.id) else {
+                    continue;
+                };
+                let origin = video_layer_origin(
+                    layer,
+                    playback.texture.width(),
+                    playback.texture.height(),
+                    now,
+                ) + animation_offset;
+                while let Ok(frame) = playback.decoder.frames.try_recv() {
+                    playback.texture.update(&Image {
+                        bytes: frame,
+                        width: playback.texture.width() as u16,
+                        height: playback.texture.height() as u16,
+                    });
+                    playback.received_frame = true;
+                }
+                if playback.received_frame {
+                    draw_texture_ex(
+                        &playback.texture,
+                        origin.x,
+                        origin.y,
+                        tint,
+                        DrawTextureParams {
+                            dest_size: Some(
+                                vec2(playback.texture.width(), playback.texture.height()) * zoom,
+                            ),
+                            ..Default::default()
+                        },
+                    );
+                }
+                continue;
+            }
             let pieces = if layer.composite_pieces.is_empty() {
                 vec![ImageCompositePiece {
                     file: animation_frame_at(layer, now).to_owned(),
@@ -102,8 +136,8 @@ impl Engine {
                 if let Some(texture) = self.texture(&key).await {
                     draw_texture_ex(
                         &texture,
-                        origin.x + piece.x * zoom,
-                        origin.y + piece.y * zoom,
+                        image_origin.x + piece.x * zoom,
+                        image_origin.y + piece.y * zoom,
                         tint,
                         DrawTextureParams {
                             dest_size: Some(vec2(texture.width(), texture.height()) * zoom),
@@ -214,7 +248,12 @@ impl Engine {
             set_camera(&stage_camera(stage.x, stage.y));
             material.set_texture("FrameMask", mask);
             gl_use_material(&material);
-            let offset = framed_foreground_offset(frame, now);
+            let offset = framed_foreground_offset(frame, now)
+                + self
+                    .framed_foreground_animations
+                    .get(&frame.frame)
+                    .map(|animation| layer_animation_offset(animation, now))
+                    .unwrap_or(Vec2::ZERO);
             // `stage_camera` already renders the off-screen scene in Artemis' top-left
             // coordinate system. Flipping it again here inverted only the character and
             // background inside an otherwise upright fgf frame (notably seleob's
@@ -285,7 +324,9 @@ impl Engine {
             let animation_zoom = animation
                 .map(|animation| layer_animation_zoom(animation, now))
                 .unwrap_or(1.0);
-            let group_position = body_position + vec2(layer.x, layer.y) + animation_offset;
+            let (x, y, movement_zoom) = foreground_layer_transform_at(layer, now);
+            let animation_zoom = animation_zoom * movement_zoom;
+            let group_position = body_position + vec2(x, y) + animation_offset;
             let Some(body_texture) = self.texture(&body_key).await else {
                 continue;
             };
@@ -523,9 +564,15 @@ impl Engine {
                 visible_characters,
                 (window_drawn, speaker_drawn, true, speaker_image_drawn),
             );
-            let glyph_drawn = self
-                .draw_dialogue_sprite(dialogue_layout.glyph_sprite.as_ref(), now)
-                .await;
+            // Some Artemis titles retain the stock glyph table entry while omitting
+            // the corresponding image (Henpri has no `pc/ja/mw/glyph.png`). Avoid
+            // issuing a failing PFS read and use the native-compatible text marker
+            // below. Games that ship the configured sprite keep their animation.
+            let glyph_sprite = dialogue_layout
+                .glyph_sprite
+                .as_ref()
+                .filter(|sprite| self.assets.contains(&sprite.key));
+            let glyph_drawn = self.draw_dialogue_sprite(glyph_sprite, now).await;
             if !glyph_drawn {
                 draw_text_ex(
                     "▼",

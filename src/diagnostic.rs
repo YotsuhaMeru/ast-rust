@@ -221,6 +221,7 @@ fn is_runtime_command(command: &crate::ast::Command) -> bool {
                 | "fg"
                 | "fgf"
                 | "fgact"
+                | "fgfact"
                 | "cgact"
                 | "quake"
                 | "flash"
@@ -232,18 +233,25 @@ fn is_runtime_command(command: &crate::ast::Command) -> bool {
                 | "staffroll"
                 | "wait"
                 | "eval"
+                | "evset"
                 | "scene"
                 | "sceneend"
                 | "exdlg"
                 | "savetitle"
                 | "ntclear"
                 | "cacheclear"
+                | "exclick"
+                | "autoplay"
+                | "bgtstop"
                 | "addbtn"
                 | "keyskip"
                 | "skipstop"
                 | "line"
                 | "cgdel"
                 | "bgm"
+                | "mbgm"
+                | "chmbgm"
+                | "mbgmstop"
                 | "bgm_fade"
                 | "bgmfade"
                 | "se"
@@ -327,6 +335,24 @@ mod tests {
         assert!(!rendered.contains("unsupported command"));
         assert!(!rendered.contains("target script \"scene\" was not found"));
         assert!(rendered.contains("optional native UI feature"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn henpri_state_and_control_commands_are_supported() {
+        let root = fixture(&[(
+            "gamestart.ast",
+            r#"ast={{{"evset",file="ev01",set="ev_set"},{"bgtstop"},{"autoplay"},{"autoplay",mode="stop"},{"exclick"},{"mbgm",file="bgm12a,bgm12b",default="bgm12a"},{"chmbgm",file="bgm12b"},{"mbgmstop"},{"fgfact",frame="frame_ss",act="移動",y=200,fg=25},{"text"}}}"#,
+        )]);
+        let assets = AssetSource::open(&root).unwrap();
+
+        let report = read_all_asts(&assets).unwrap();
+        let rendered = report.render();
+
+        assert_eq!(report.summary.errors, 0);
+        assert_eq!(report.summary.warnings, 0);
+        assert_eq!(report.summary.fallbacks, 0);
+        assert!(!rendered.contains("unsupported command"));
         fs::remove_dir_all(root).unwrap();
     }
 

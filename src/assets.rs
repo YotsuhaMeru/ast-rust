@@ -19,6 +19,7 @@ struct AssetSourceInner {
     config: GameConfig,
     save_path: PathBuf,
     external_root: PathBuf,
+    unpacked_root: Option<PathBuf>,
 }
 
 enum AssetSourceKind {
@@ -64,6 +65,7 @@ impl AssetSource {
     }
 
     pub fn open_with_external_root(path: &Path, external_root: PathBuf) -> Result<Self> {
+        let unpacked_root = matching_unpacked_root(path, &external_root);
         let kind = if path.is_dir() {
             AssetSourceKind::Directory(path.to_path_buf())
         } else {
@@ -96,6 +98,7 @@ impl AssetSource {
             config: GameConfig::default(),
             save_path: external_root.join("rust_savedata.json"),
             external_root,
+            unpacked_root,
         }));
         const TABLE_PATH: &str = "system/table/list_windows.tbl";
         const JAPANESE_TABLE_PATH: &str = "system/table/list_windows_ja.tbl";
@@ -249,6 +252,29 @@ impl AssetSource {
         self.0.external_root.join(native_path(path))
     }
 
+    /// Resolves an unpacked source file before falling back to the external resource directory.
+    ///
+    /// Files consumed by external tools, such as video decoders, need a physical path. During
+    /// development those original files live in the unpacked asset directory even when the active
+    /// game data comes from PFS archives and converted resources use a separate external root.
+    pub fn loose_file_path(&self, path: &str) -> Option<PathBuf> {
+        let relative = native_path(path);
+        if let AssetSourceKind::Directory(root) = &self.0.kind {
+            let source = root.join(&relative);
+            if source.is_file() {
+                return Some(source);
+            }
+        }
+        if let Some(root) = &self.0.unpacked_root {
+            let source = root.join(&relative);
+            if source.is_file() {
+                return Some(source);
+            }
+        }
+        let external = self.0.external_root.join(relative);
+        external.is_file().then_some(external)
+    }
+
     pub fn description(&self) -> String {
         match &self.0.kind {
             AssetSourceKind::Directory(root) => root.display().to_string(),
@@ -269,6 +295,18 @@ fn effective_parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+fn matching_unpacked_root(path: &Path, external_root: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        return Some(path.to_path_buf());
+    }
+    let game = external_root.file_name()?.to_str()?;
+    let project_root = external_root.parent()?.parent()?;
+    let unpacked = project_root
+        .join("dev")
+        .join(format!("unpacked_assets_{game}"));
+    unpacked.is_dir().then_some(unpacked)
 }
 
 fn normalize_str(path: &str) -> String {
@@ -397,6 +435,37 @@ mod tests {
     }
 
     #[test]
+    fn archive_source_resolves_loose_files_from_matching_unpacked_assets() {
+        let directory = std::env::temp_dir().join(format!(
+            "artemis-archive-loose-file-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let archive_input = directory.join("archive-input");
+        let external_root = directory.join("gamepfs/sample");
+        let unpacked_root = directory.join("dev/unpacked_assets_sample");
+        let archive = external_root.join("root.pfs");
+        let video = unpacked_root.join("image/anime/snow03.ogv");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(archive_input.join("script")).unwrap();
+        fs::create_dir_all(&external_root).unwrap();
+        fs::create_dir_all(video.parent().unwrap()).unwrap();
+        fs::write(archive_input.join("script/gamestart.ast"), "ast={}").unwrap();
+        fs::write(&video, []).unwrap();
+        let mut builder = ArchiveBuilder::new();
+        builder.add_dir(&archive_input).unwrap();
+        builder.write(&archive).unwrap();
+
+        let assets = AssetSource::open_with_external_root(&archive, external_root).unwrap();
+
+        assert_eq!(
+            assets.loose_file_path("image/anime/snow03.ogv"),
+            Some(video)
+        );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn uses_explicit_external_root_for_loose_files_and_saves() {
         let directory = std::env::temp_dir().join(format!(
             "artemis-external-root-test-{}-{:?}",
@@ -417,6 +486,13 @@ mod tests {
         assert_eq!(
             assets.external_path("movie/mb/opening.mp4"),
             external_root.join(PathBuf::from("movie/mb/opening.mp4"))
+        );
+        fs::create_dir_all(assets_root.join("image/anime")).unwrap();
+        let original_video = assets_root.join("image/anime/eyecatch.ogv");
+        fs::write(&original_video, []).unwrap();
+        assert_eq!(
+            assets.loose_file_path("image/anime/eyecatch.ogv"),
+            Some(original_video)
         );
         fs::remove_dir_all(directory).unwrap();
     }

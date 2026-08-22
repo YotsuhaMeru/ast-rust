@@ -71,6 +71,8 @@ fn image_layer_from_command(command: &Command, id: i64, skipped: bool) -> Option
         animation_frame_seconds: 0.0,
         animation_started: 0.0,
         composite_pieces: Vec::new(),
+        video: command.integer("movie") == Some(1),
+        video_looped: command.integer("movie") == Some(1) && command.integer("loop") != Some(0),
     })
 }
 
@@ -182,6 +184,78 @@ pub(super) fn image_layer_transform_at(layer: &ImageLayer, now: f64) -> (f32, f3
     )
 }
 
+pub(super) fn video_layer_origin(layer: &ImageLayer, width: f32, height: f32, now: f64) -> Vec2 {
+    let (x, y, zoom) = image_layer_transform_at(layer, now);
+    vec2(
+        layer.base_x + x - width * zoom / 2.0,
+        layer.base_y + y - height * zoom / 2.0,
+    )
+}
+
+fn background_animation_target(layer: &ImageLayer, command: &Command) -> bool {
+    if let Some(id) = command.integer("id") {
+        return layer.id == id
+            && command
+                .number("lv")
+                .is_none_or(|level| layer.level == level as f32);
+    }
+    command
+        .string("stage")
+        .is_none_or(|stage| layer.file.starts_with(stage))
+}
+
+pub(super) fn apply_background_movement_to(
+    base: &mut Option<ImageLayer>,
+    layers: &mut [ImageLayer],
+    command: &Command,
+    now: f64,
+    skipped: bool,
+) -> bool {
+    let mut target = if command.integer("id").is_some() {
+        layers
+            .iter_mut()
+            .find(|layer| background_animation_target(layer, command))
+    } else {
+        base.as_mut()
+            .filter(|layer| background_animation_target(layer, command))
+            .or_else(|| {
+                layers
+                    .iter_mut()
+                    .rev()
+                    .find(|layer| background_animation_target(layer, command))
+            })
+    };
+    let Some(layer) = target.as_mut() else {
+        return false;
+    };
+
+    let (current_x, current_y, current_zoom) = image_layer_transform_at(layer, now);
+    let destination_x = current_x + command.number("x").unwrap_or(0.0) as f32;
+    let destination_y = current_y + command.number("y").unwrap_or(0.0) as f32;
+    let destination_zoom = command
+        .number("zoom")
+        .map_or(current_zoom, |zoom| zoom as f32 / 100.0);
+    let duration = command.number("time").unwrap_or(0.0).max(0.0) / 1000.0;
+    let channel = |from, to, supplied| {
+        (supplied && !skipped && duration > 0.0).then_some(ImageTweenChannel { from, to, duration })
+    };
+    layer.x = destination_x;
+    layer.y = destination_y;
+    layer.zoom = destination_zoom;
+    layer.tween = ImageTween {
+        x: channel(current_x, destination_x, command.number("x").is_some()),
+        y: channel(current_y, destination_y, command.number("y").is_some()),
+        zoom: channel(
+            current_zoom,
+            destination_zoom,
+            command.number("zoom").is_some(),
+        ),
+        started: (!skipped && duration > 0.0).then_some(now),
+        easing: image_tween_easing(command),
+    };
+    true
+}
+
 pub(super) fn animation_frame_at(layer: &ImageLayer, now: f64) -> &str {
     if layer.animation_frames.is_empty() || layer.animation_frame_seconds <= 0.0 {
         return &layer.file;
@@ -274,6 +348,8 @@ pub(super) fn apply_foreground_to(
         path: command.string("path").unwrap_or(":fg/").to_owned(),
         x: command.number("x").unwrap_or(0.0) as f32,
         y: command.number("y").unwrap_or(0.0) as f32,
+        zoom: command.number("zoom").unwrap_or(100.0) as f32 / 100.0,
+        tween: ImageTween::default(),
     };
     if let Some(existing) = foregrounds.iter_mut().find(|item| item.id == id) {
         *existing = layer;
@@ -281,6 +357,58 @@ pub(super) fn apply_foreground_to(
         foregrounds.push(layer);
         foregrounds.sort_by_key(|item| item.id);
     }
+}
+
+pub(super) fn foreground_layer_transform_at(layer: &Layer, now: f64) -> (f32, f32, f32) {
+    let easing = layer.tween.easing;
+    let started = layer.tween.started;
+    (
+        sample_image_tween_channel(layer.tween.x, started, easing, now, layer.x),
+        sample_image_tween_channel(layer.tween.y, started, easing, now, layer.y),
+        sample_image_tween_channel(layer.tween.zoom, started, easing, now, layer.zoom),
+    )
+}
+
+pub(super) fn apply_foreground_movement_to(
+    foregrounds: &mut [Layer],
+    command: &Command,
+    now: f64,
+    skipped: bool,
+) -> bool {
+    let id = command.integer("id").unwrap_or(20);
+    let Some(layer) = foregrounds.iter_mut().find(|layer| {
+        layer.id == id
+            && command
+                .string("ch")
+                .is_none_or(|character| layer.character.as_deref() == Some(character))
+    }) else {
+        return false;
+    };
+    let (current_x, current_y, current_zoom) = foreground_layer_transform_at(layer, now);
+    let destination_x = current_x + command.number("x").unwrap_or(0.0) as f32;
+    let destination_y = current_y + command.number("y").unwrap_or(0.0) as f32;
+    let destination_zoom = command
+        .number("zoom")
+        .map_or(current_zoom, |zoom| zoom as f32 / 100.0);
+    let duration = command.number("time").unwrap_or(0.0).max(0.0) / 1000.0;
+    let channel = |from, to, supplied| {
+        (supplied && !skipped && duration > 0.0).then_some(ImageTweenChannel { from, to, duration })
+    };
+    layer.x = destination_x;
+    layer.y = destination_y;
+    layer.zoom = destination_zoom;
+    layer.tween = ImageTween {
+        x: channel(current_x, destination_x, command.number("x").is_some()),
+        y: channel(current_y, destination_y, command.number("y").is_some()),
+        zoom: channel(
+            current_zoom,
+            destination_zoom,
+            command.number("zoom").is_some(),
+        ),
+        started: (!skipped && duration > 0.0).then_some(now),
+        easing: image_tween_easing(command),
+    };
+    true
 }
 
 pub(super) fn framed_foreground_from_command(
@@ -490,7 +618,7 @@ pub(super) fn warning_is_new(warnings: &mut HashSet<String>, script: &str, key: 
 }
 
 pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Vec2 {
-    let progress = ((now - animation.started) / animation.duration).clamp(0.0, 1.0) as f32;
+    let progress = layer_animation_progress(animation, now);
     let size = animation.size;
     match animation.action.as_str() {
         "びっくり" | "ジャンプ" => {
@@ -526,12 +654,15 @@ pub(super) fn layer_animation_offset(animation: &LayerAnimation, now: f64) -> Ve
             0.0,
             sample_keyframes(progress, &[0.0, size, 0.0, size, 0.0]),
         ),
-        "ud" => vec2(0.0, sample_keyframes(progress, &[0.0, -size, 0.0])),
+        "ud" | "浮遊" => vec2(0.0, sample_keyframes(progress, &[0.0, -size, 0.0])),
+        "振動下" => vec2(0.0, sample_keyframes(progress, &[0.0, size, 0.0])),
+        "振動右" => vec2(sample_keyframes(progress, &[0.0, size, 0.0]), 0.0),
+        "振動" => vec2(0.0, sample_keyframes(progress, &[0.0, size, -size, 0.0])),
         "いいえ" | "ゆらゆら" => vec2(
             sample_keyframes(progress, &[0.0, -size, size, -size, 0.0]),
             0.0,
         ),
-        "rlr" => vec2(
+        "rlr" | "浮遊横" => vec2(
             sample_keyframes(progress, &[0.0, size, -size, size, 0.0]),
             0.0,
         ),
@@ -559,8 +690,25 @@ pub(super) fn layer_animation_zoom(animation: &LayerAnimation, now: f64) -> f32 
     if animation.action != "ドッキリ" {
         return 1.0;
     }
-    let progress = ((now - animation.started) / animation.duration).clamp(0.0, 1.0) as f32;
+    let progress = layer_animation_progress(animation, now);
     sample_keyframes(progress, &[1.0, animation.size / 100.0, 1.0])
+}
+
+fn layer_animation_progress(animation: &LayerAnimation, now: f64) -> f32 {
+    let elapsed = (now - animation.started).max(0.0);
+    if animation.cycle_duration <= 0.0 {
+        return 1.0;
+    }
+    if elapsed >= animation.duration && animation.duration.is_finite() {
+        return 1.0;
+    }
+    let remainder = elapsed % animation.cycle_duration;
+    let epsilon = animation.cycle_duration * f64::EPSILON * 8.0;
+    if remainder <= epsilon || animation.cycle_duration - remainder <= epsilon {
+        0.0
+    } else {
+        (remainder / animation.cycle_duration) as f32
+    }
 }
 
 fn sample_keyframes(progress: f32, values: &[f32]) -> f32 {

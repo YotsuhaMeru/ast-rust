@@ -9,8 +9,9 @@ use super::{
     },
     loop_voice_effective_gain,
     media::{
-        resolve_movie_path, resolve_movie_path_with_extension, staff_image_base,
-        staff_image_composite, staff_roll_duration,
+        layer_video_alpha_path, resolve_layer_video_path, resolve_movie_path,
+        resolve_movie_path_with_extension, staff_image_base, staff_image_composite,
+        staff_roll_duration,
     },
     move_choice_focus, move_external_map_focus,
     preload::script_preload_assets,
@@ -26,13 +27,14 @@ use super::{
         transition_post_wait, transition_progress, transition_rule_name,
     },
     scene::{
-        animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_animation,
-        attach_image_composite, background_layer_from_command, base_background_layer_from_command,
-        evaluate_flag_condition, evaluate_flag_expression, foreground_changes_composition,
+        animation_frame_at, apply_background_layer_to, apply_background_movement_to,
+        apply_foreground_movement_to, apply_foreground_to, apply_framed_foreground_to,
+        attach_foreground_to_frame, attach_image_animation, attach_image_composite,
+        background_layer_from_command, base_background_layer_from_command, evaluate_flag_condition,
+        evaluate_flag_expression, foreground_changes_composition, foreground_layer_transform_at,
         framed_foreground_from_command, framed_foreground_offset, image_layer_transform_at,
         layer_animation_offset, layer_animation_zoom, message_portrait_file, message_portrait_path,
-        parse_hex_color, unsupported_warning, warning_is_new,
+        parse_hex_color, unsupported_warning, video_layer_origin, warning_is_new,
     },
 };
 use crate::{
@@ -583,6 +585,8 @@ fn buffered_image_composition_stays_hidden_until_transition_commit() {
         path: ":fg/".to_owned(),
         x: 0.0,
         y: 0.0,
+        zoom: 1.0,
+        tween: ImageTween::default(),
     });
     let original = visible.clone();
     let mut pending = None;
@@ -798,6 +802,8 @@ fn id_background_command_creates_overlay_layer_like_artemis() {
             animation_frame_seconds: 0.0,
             animation_started: 0.0,
             composite_pieces: Vec::new(),
+            video: false,
+            video_looped: false,
         }
     );
 }
@@ -822,6 +828,8 @@ fn background_overlay_replaces_layer_with_same_id() {
         animation_frame_seconds: 0.0,
         animation_started: 0.0,
         composite_pieces: Vec::new(),
+        video: false,
+        video_looped: false,
     }];
     let replacement = background_layer_from_command(&background_command(
         r#"{{"bg",file="cinema01",id=5,path=":sys/",alpha=192}}"#,
@@ -836,9 +844,135 @@ fn background_overlay_replaces_layer_with_same_id() {
 }
 
 #[test]
+fn henpri_movie_background_creates_looping_video_overlay_metadata() {
+    let command = background_command(
+        r#"{{"bg",bx=800,by=450,file="snow03",id=8,loop=-1,lv=8,movie=1,path=":ani/",time=1000}}"#,
+    );
+    let layer = background_layer_from_command(&command).unwrap();
+
+    assert!(layer.video);
+    assert!(layer.video_looped);
+    assert_eq!(layer.id, 8);
+    assert_eq!(layer.level, 8.0);
+    assert_eq!((layer.base_x, layer.base_y), (800.0, 450.0));
+    assert_eq!(
+        video_layer_origin(&layer, 1600.0, 900.0, 0.0),
+        vec2(0.0, 0.0)
+    );
+}
+
+#[test]
+fn layer_video_discovers_documented_ogv_alpha_companion() {
+    let root = std::env::temp_dir().join(format!("artemis-layer-alpha-{}", std::process::id()));
+    let color = root.join("snow03.ogv");
+    let alpha = root.join("snow03_m.ogv");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(&color, []).unwrap();
+    assert_eq!(layer_video_alpha_path(&color), None);
+    std::fs::write(&alpha, []).unwrap();
+    assert_eq!(layer_video_alpha_path(&color), Some(alpha));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolves_layer_video_from_artemis_image_alias() {
+    let root = std::env::temp_dir().join(format!("artemis-layer-video-{}", std::process::id()));
+    let assets_root = root.join("dev/unpacked_assets_henpri");
+    let external_root = root.join("gamepfs/henpri");
+    let video = assets_root.join("image/anime/eyecatch.ogv");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(assets_root.join("script")).unwrap();
+    std::fs::create_dir_all(&external_root).unwrap();
+    std::fs::write(&video, []).unwrap();
+    let assets = AssetSource::open_with_external_root(&assets_root, external_root).unwrap();
+
+    assert_eq!(
+        resolve_layer_video_path(&assets, "eyecatch", ":ani/").unwrap(),
+        video
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolves_real_henpri_movie_backgrounds_when_launcher_selects_archive() {
+    let assets_root = std::path::Path::new("dev/unpacked_assets_henpri");
+    let external_root = std::path::Path::new("gamepfs/henpri");
+    let archive = external_root.join("root.pfs");
+    if !assets_root.is_dir() || !archive.is_file() {
+        return;
+    }
+    let assets = AssetSource::open_with_external_root(&archive, external_root.to_owned()).unwrap();
+
+    let snow = resolve_layer_video_path(&assets, "snow03", ":ani/").unwrap();
+    assert_eq!(snow, assets_root.join("image/anime/snow03.ogv"));
+    assert_eq!(
+        layer_video_alpha_path(&snow).unwrap(),
+        assets_root.join("image/anime/snow03_m.ogv")
+    );
+    assert_eq!(
+        resolve_layer_video_path(&assets, "eyecatch", ":ani/").unwrap(),
+        assets_root.join("image/anime/eyecatch.ogv")
+    );
+}
+
+#[test]
 fn base_background_command_does_not_create_overlay_layer() {
     let command = background_command(r#"{{"bg",file="bg001",path=":bg/"}}"#);
     assert!(background_layer_from_command(&command).is_none());
+}
+
+#[test]
+fn background_animation_movement_is_relative_and_zoom_is_absolute() {
+    let mut base = Some(
+        base_background_layer_from_command(
+            &background_command(r#"{{"bg",file="zbg06c",x=100,y=-50,zoom=120}}"#),
+            false,
+        )
+        .unwrap(),
+    );
+    let command = background_command(
+        r#"{{"cgact",stage="zbg06",act="移動",x=40,y=10,zoom=90,time=1000,ease="none"}}"#,
+    );
+
+    assert!(apply_background_movement_to(
+        &mut base,
+        &mut [],
+        &command,
+        5.0,
+        false
+    ));
+    let layer = base.unwrap();
+    let start = image_layer_transform_at(&layer, 5.0);
+    assert_eq!((start.0, start.1), (100.0, -50.0));
+    assert!((start.2 - 1.2).abs() < 0.000_001);
+    let middle = image_layer_transform_at(&layer, 5.5);
+    assert_eq!((middle.0, middle.1), (120.0, -45.0));
+    assert!((middle.2 - 1.05).abs() < 0.000_001);
+    let end = image_layer_transform_at(&layer, 6.0);
+    assert_eq!((end.0, end.1), (140.0, -40.0));
+    assert!((end.2 - 0.9).abs() < 0.000_001);
+}
+
+#[test]
+fn background_animation_targets_matching_overlay_id_and_level() {
+    let mut layers = [background_layer_from_command(&background_command(
+        r#"{{"bg",file="cinema01",id=9,lv=9,x=600,path=":cg/"}}"#,
+    ))
+    .unwrap()];
+    let command =
+        background_command(r#"{{"cgact",id=9,lv=9,act="移動",x=100,time=20000,file="cinema01"}}"#);
+
+    assert!(apply_background_movement_to(
+        &mut None,
+        &mut layers,
+        &command,
+        10.0,
+        true
+    ));
+    assert_eq!(image_layer_transform_at(&layers[0], 10.0).0, 700.0);
+    assert_eq!(layers[0].tween, ImageTween::default());
 }
 
 #[test]
@@ -933,6 +1067,8 @@ fn old_save_without_background_tween_fields_remains_deserializable() {
     assert!(save.base_background_layer.is_none());
     assert_eq!(save.background_layers[0].tween, ImageTween::default());
     assert_eq!(save.background_layers[0].base_x, 0.0);
+    assert!(!save.background_layers[0].video);
+    assert!(!save.background_layers[0].video_looped);
 }
 
 #[test]
@@ -1124,6 +1260,8 @@ fn mode_one_creates_message_portrait_without_stage_layer() {
         path: ":fg/hiy/no/".to_owned(),
         x: 0.0,
         y: 0.0,
+        zoom: 1.0,
+        tween: ImageTween::default(),
     }];
     let mut portraits = HashMap::new();
 
@@ -1156,6 +1294,34 @@ fn mode_three_creates_both_stage_layer_and_message_portrait() {
 }
 
 #[test]
+fn foreground_animation_movement_is_relative_and_zoom_is_absolute() {
+    let command = foreground_command(
+        r#"{{"fg",ch="ソフィーヤ",file="sof_z1b0900",id=4,mode=3,x=-900,y=-900,zoom=80}}"#,
+    );
+    let mut foregrounds = Vec::new();
+    apply_foreground_to(&mut foregrounds, &mut HashMap::new(), &command);
+    let movement = foreground_command(
+        r#"{{"fgact",ch="ソフィーヤ",id=4,act="移動",x=700,y=500,zoom=110,time=10000,ease="none"}}"#,
+    );
+
+    assert!(apply_foreground_movement_to(
+        &mut foregrounds,
+        &movement,
+        10.0,
+        false
+    ));
+    let start = foreground_layer_transform_at(&foregrounds[0], 10.0);
+    assert_eq!((start.0, start.1), (-900.0, -900.0));
+    assert!((start.2 - 0.8).abs() < 0.000_001);
+    let middle = foreground_layer_transform_at(&foregrounds[0], 15.0);
+    assert_eq!((middle.0, middle.1), (-550.0, -650.0));
+    assert!((middle.2 - 0.95).abs() < 0.000_001);
+    let end = foreground_layer_transform_at(&foregrounds[0], 20.0);
+    assert_eq!((end.0, end.1), (-200.0, -400.0));
+    assert!((end.2 - 1.1).abs() < 0.000_001);
+}
+
+#[test]
 fn foreground_type_replacement_does_not_change_composition() {
     let existing = Layer {
         id: 13,
@@ -1166,6 +1332,8 @@ fn foreground_type_replacement_does_not_change_composition() {
         path: ":fg/asu/z1/".to_owned(),
         x: 0.0,
         y: 0.0,
+        zoom: 1.0,
+        tween: ImageTween::default(),
     };
     let replacement = foreground_command(
         r#"{{"fg",ch="あすみ",file="asu_z1b0510",face="b0052",id=13,mode=3,path=":fg/asu/z1/"}}"#,
@@ -1266,6 +1434,8 @@ fn framed_foreground_face_replacement_is_not_a_composition_change() {
             path: ":fg/hiy/z1/".to_owned(),
             x: 0.0,
             y: 0.0,
+            zoom: 1.0,
+            tween: ImageTween::default(),
         }),
         started: 0.0,
         duration: 0.25,
@@ -1477,6 +1647,10 @@ fn foreground_animation_timings_match_native_tween_sequences() {
     assert_eq!(foreground_animation_duration("ud", 1_000.0), 2_000.0);
     assert_eq!(foreground_animation_defaults("rlr"), Some((120.0, 12.0)));
     assert_eq!(foreground_animation_duration("rlr", 1_000.0), 4_000.0);
+    assert_eq!(foreground_animation_defaults("浮遊"), Some((120.0, 10.0)));
+    assert_eq!(foreground_animation_duration("浮遊", 30.0), 120.0);
+    assert_eq!(foreground_animation_defaults("振動右"), Some((400.0, 10.0)));
+    assert_eq!(foreground_animation_duration("振動右", 50.0), 100.0);
     assert_eq!(foreground_animation_duration("縦揺れ", 50.0), 450.0);
     assert_eq!(foreground_animation_defaults("停止"), None);
 }
@@ -1488,6 +1662,7 @@ fn foreground_animation_offsets_follow_native_keyframes() {
         action: action.to_owned(),
         started: 10.0,
         duration,
+        cycle_duration: duration,
         size,
     };
 
@@ -1536,6 +1711,68 @@ fn foreground_animation_offsets_follow_native_keyframes() {
     assert_eq!(layer_animation_offset(&right_left_right, 13.0).x, 12.0);
     assert_eq!(
         layer_animation_offset(&right_left_right, 14.0),
+        vec2(0.0, 0.0)
+    );
+
+    let repeated_down = LayerAnimation {
+        id: 8,
+        action: "振動下".to_owned(),
+        started: 10.0,
+        duration: f64::INFINITY,
+        cycle_duration: 0.4,
+        size: 15.0,
+    };
+    assert_eq!(layer_animation_offset(&repeated_down, 10.2).y, 15.0);
+    assert_eq!(layer_animation_offset(&repeated_down, 10.4).y, 0.0);
+    assert_eq!(layer_animation_offset(&repeated_down, 10.6).y, 15.0);
+
+    let floating_horizontal = LayerAnimation {
+        id: 4,
+        action: "浮遊横".to_owned(),
+        started: 10.0,
+        duration: f64::INFINITY,
+        cycle_duration: 0.4,
+        size: -2.0,
+    };
+    assert_eq!(layer_animation_offset(&floating_horizontal, 10.1).x, -2.0);
+    assert_eq!(layer_animation_offset(&floating_horizontal, 10.2).x, 2.0);
+
+    let henpri_floating = LayerAnimation {
+        id: 9,
+        action: "浮遊".to_owned(),
+        started: 10.0,
+        duration: 0.6,
+        cycle_duration: 0.12,
+        size: 25.0,
+    };
+    assert_eq!(
+        layer_animation_offset(&henpri_floating, 10.0),
+        vec2(0.0, 0.0)
+    );
+    assert_eq!(layer_animation_offset(&henpri_floating, 10.06).y, -25.0);
+    assert_eq!(
+        layer_animation_offset(&henpri_floating, 10.12),
+        vec2(0.0, 0.0)
+    );
+
+    let henpri_vibrate_right = LayerAnimation {
+        id: 11,
+        action: "振動右".to_owned(),
+        started: 10.0,
+        duration: 0.1,
+        cycle_duration: 0.1,
+        size: 30.0,
+    };
+    assert_eq!(
+        layer_animation_offset(&henpri_vibrate_right, 10.0),
+        vec2(0.0, 0.0)
+    );
+    assert_eq!(
+        layer_animation_offset(&henpri_vibrate_right, 10.05),
+        vec2(30.0, 0.0)
+    );
+    assert_eq!(
+        layer_animation_offset(&henpri_vibrate_right, 10.1),
         vec2(0.0, 0.0)
     );
 }

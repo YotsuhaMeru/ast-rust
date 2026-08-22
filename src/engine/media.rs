@@ -1,3 +1,4 @@
+use super::graphics::image_base_path;
 use crate::assets::AssetSource;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -17,6 +18,31 @@ pub(super) struct MovieDecoder {
 #[cfg(test)]
 pub(super) fn resolve_movie_path(assets: &AssetSource, logical_name: &str) -> Option<PathBuf> {
     resolve_movie_path_with_extension(assets, logical_name, None)
+}
+
+pub(super) fn resolve_layer_video_path(
+    assets: &AssetSource,
+    logical_name: &str,
+    tag_path: &str,
+) -> Option<PathBuf> {
+    let config = assets.config();
+    let normalized = logical_name.replace('\\', "/");
+    let stem = [".mja", ".ogv"]
+        .into_iter()
+        .find_map(|extension| normalized.strip_suffix(extension))
+        .unwrap_or(&normalized);
+    let base = image_base_path(config, tag_path);
+    ["mja", "ogv"]
+        .into_iter()
+        .map(|extension| crate::config::join(&base, &format!("{stem}.{extension}")))
+        .find_map(|candidate| assets.loose_file_path(&candidate))
+}
+
+pub(super) fn layer_video_alpha_path(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_str()?;
+    let extension = path.extension()?.to_str()?;
+    let alpha = path.with_file_name(format!("{stem}_m.{extension}"));
+    alpha.is_file().then_some(alpha)
 }
 
 pub(super) fn resolve_movie_path_with_extension(
@@ -84,17 +110,52 @@ fn configure_hidden_process(command: &mut ProcessCommand) {
 }
 
 pub(super) fn spawn_movie_decoder(path: &Path, width: u32, height: u32) -> Option<MovieDecoder> {
+    spawn_scaled_movie_decoder(path, None, width, height, false)
+}
+
+pub(super) fn spawn_layer_video_decoder(
+    path: &Path,
+    alpha_path: Option<&Path>,
+    width: u32,
+    height: u32,
+    looped: bool,
+) -> Option<MovieDecoder> {
+    spawn_scaled_movie_decoder(path, alpha_path, width, height, looped)
+}
+
+fn spawn_scaled_movie_decoder(
+    path: &Path,
+    alpha_path: Option<&Path>,
+    width: u32,
+    height: u32,
+    looped: bool,
+) -> Option<MovieDecoder> {
     let frame_bytes = width as usize * height as usize * 4;
-    let video_filter = format!(
-        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black"
+    let scale = format!(
+        "scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
     );
     for executable in multimedia_tool_candidates("ffmpeg") {
         let mut command = ProcessCommand::new(executable);
+        command.args(["-loglevel", "error", "-re"]);
+        if looped {
+            command.args(["-stream_loop", "-1"]);
+        }
+        command.arg("-i").arg(path);
+        if let Some(alpha_path) = alpha_path {
+            if looped {
+                command.args(["-stream_loop", "-1"]);
+            }
+            command
+                .arg("-i")
+                .arg(alpha_path)
+                .args(["-an", "-filter_complex"]);
+            command.arg(format!(
+                "[0:v]{scale},format=rgba[color];[1:v]{scale},format=gray[alpha];[color][alpha]alphamerge"
+            ));
+        } else {
+            command.args(["-an", "-vf"]).arg(&scale);
+        }
         command
-            .args(["-loglevel", "error", "-re", "-i"])
-            .arg(path)
-            .args(["-an", "-vf"])
-            .arg(&video_filter)
             .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

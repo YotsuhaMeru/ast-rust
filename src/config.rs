@@ -72,6 +72,7 @@ pub struct GameConfig {
     image_aliases: BTreeMap<String, String>,
     sound_aliases: BTreeMap<String, String>,
     movie_aliases: BTreeMap<String, String>,
+    bgm_aliases: BTreeMap<String, String>,
     language_directories: BTreeMap<String, String>,
     system_voice_groups: BTreeMap<String, Vec<String>>,
     foreground_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
@@ -123,6 +124,7 @@ impl Default for GameConfig {
             image_aliases: default_image_aliases(),
             sound_aliases: default_sound_aliases(),
             movie_aliases: BTreeMap::new(),
+            bgm_aliases: BTreeMap::new(),
             language_directories: BTreeMap::new(),
             system_voice_groups: BTreeMap::new(),
             foreground_positions: BTreeMap::new(),
@@ -250,6 +252,18 @@ impl GameConfig {
                         Some((name.clone(), file.clone()))
                     }
                     _ => None,
+                })
+                .collect();
+        }
+        if let Some(extra_bgm) = root.table("extra_bgm") {
+            config.bgm_aliases = extra_bgm
+                .fields
+                .iter()
+                .filter_map(|(name, value)| {
+                    let Value::Table(record) = value else {
+                        return None;
+                    };
+                    table_array_string(record, 1).map(|file| (name.clone(), file))
                 })
                 .collect();
         }
@@ -467,6 +481,13 @@ impl GameConfig {
     pub fn sound_asset(&self, alias: &str, file: &str) -> String {
         let file = with_extension(file, &self.sound_extension);
         join(&self.sound_directory(alias), &file)
+    }
+
+    pub fn bgm_file<'a>(&'a self, logical_name: &'a str) -> &'a str {
+        self.bgm_aliases
+            .get(logical_name)
+            .map(String::as_str)
+            .unwrap_or(logical_name)
     }
 
     pub fn movie_file<'a>(&'a self, logical_name: &'a str) -> &'a str {

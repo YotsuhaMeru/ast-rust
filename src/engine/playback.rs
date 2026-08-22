@@ -189,6 +189,8 @@ impl Engine {
         fade_milliseconds: f64,
         pan: Option<f32>,
     ) {
+        let file = self.assets.config().bgm_file(file).to_owned();
+        let file = file.as_str();
         let now = get_time();
         let gain = gain.clamp(0.0, 1.0);
 
@@ -569,6 +571,15 @@ impl Engine {
             }
         } else {
             self.finish_voice(now);
+        }
+    }
+
+    pub(super) fn stop_background_talk_faded(&mut self, milliseconds: f64) {
+        let now = get_time();
+        for playback in self.loop_voices.values_mut() {
+            if !playback.logical_file.contains("bgv") {
+                playback.tween_effective_gain(0.0, milliseconds, now, true);
+            }
         }
     }
 

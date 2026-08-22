@@ -229,6 +229,9 @@ impl Engine {
         tag_path: &str,
     ) -> Option<ImageAnimation> {
         let descriptor = image_animation_descriptor(self.assets.config(), file, tag_path);
+        if !self.assets.contains(&descriptor) {
+            return None;
+        }
         let source = self.assets.read_string(&descriptor).ok()?;
         parse_image_animation(&source)
     }
@@ -239,6 +242,9 @@ impl Engine {
         tag_path: &str,
     ) -> Option<ImageComposite> {
         let descriptor = image_animation_descriptor(self.assets.config(), file, tag_path);
+        if !self.assets.contains(&descriptor) {
+            return None;
+        }
         let source = self.assets.read_string(&descriptor).ok()?;
         parse_image_composite(&source)
     }
@@ -466,10 +472,19 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                     // clips are generally one-shot and preloading them can retain
                     // a large portion of a game's voice archive in memory.
                 }
-                "bgm" => {
+                "bgm" | "mbgm" | "chmbgm" => {
+                    let file = match command.name.as_str() {
+                        "mbgm" => command.string("default").or_else(|| {
+                            command
+                                .string("file")
+                                .and_then(|files| files.split(',').next())
+                        }),
+                        _ => command.string("file"),
+                    };
                     if command.integer("stop") != Some(1)
-                        && let Some(file) = command.string("file")
+                        && let Some(file) = file
                     {
+                        let file = assets.config().bgm_file(file);
                         for candidate in [
                             assets.config().sound_asset("bgm", file),
                             assets.config().sound_asset("bgm", &format!("{file}_a")),

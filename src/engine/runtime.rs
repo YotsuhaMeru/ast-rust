@@ -422,6 +422,7 @@ impl Engine {
             }
             "fg" => self.apply_foreground_command(&command),
             "fgf" => self.apply_framed_foreground_command(&command),
+            "fgfact" => self.start_framed_foreground_animation(&command),
             "fgact" => self.start_foreground_animation(&command),
             "cgact" => self.start_background_animation(&command),
             "quake" => self.start_quake(&command),
@@ -476,6 +477,18 @@ impl Engine {
                     self.warn_unsupported(&command);
                 }
             }
+            // `evset` updates the persistent event/CG unlock tables in Artemis.
+            // Keep both identifiers because titles consult either the set name or
+            // the concrete file when constructing their gallery.
+            "evset" if command.integer("lock") != Some(1) => {
+                for unlock in [command.string("set"), command.string("file")]
+                    .into_iter()
+                    .flatten()
+                {
+                    self.unlocked_scenes.insert(unlock.to_owned());
+                }
+            }
+            "evset" => {}
             "scene" | "sceneend" => match scene_unlock_name(&command) {
                 Ok(Some(scene)) => {
                     self.unlocked_scenes.insert(scene.to_owned());
@@ -497,9 +510,26 @@ impl Engine {
                     .unwrap_or_default()
                     .to_owned();
             }
-            // These commands clear caches or optional notification/message UI
-            // that this runtime does not retain, so their native equivalent is a no-op.
-            "ntclear" | "cacheclear" => {}
+            // These commands clear caches, optional notification/message UI, or
+            // the engine's dummy-click marker. This runtime retains none of them.
+            "ntclear" | "cacheclear" | "exclick" => {}
+            // Henpri uses scripted autoplay around hands-free event sequences.
+            // Its native tag directly enters/leaves automode, which maps to the
+            // runtime's existing automatic dialogue progression flag.
+            "autoplay" => {
+                self.auto = command.string("mode") != Some("stop");
+                self.auto_started = get_time();
+            }
+            // Background-talk voice uses the loop-voice subsystem, but native
+            // `bgt_stop` deliberately preserves ambient files containing `bgv`.
+            "bgtstop" => {
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command.number("time").unwrap_or(0.0).max(0.0)
+                };
+                self.stop_background_talk_faded(milliseconds);
+            }
             "addbtn" => {
                 self.external_link_button = external_link_button(&command);
             }
@@ -542,6 +572,43 @@ impl Engine {
                     self.play_bgm(file, looped, gain, play_milliseconds, pan)
                         .await;
                 }
+            }
+            "mbgm" | "chmbgm" => {
+                let file = if command.name == "mbgm" {
+                    command.string("default").or_else(|| {
+                        command
+                            .string("file")
+                            .and_then(|files| files.split(',').next())
+                    })
+                } else {
+                    command.string("file")
+                };
+                if let Some(file) = file {
+                    let milliseconds = if self.skip {
+                        0.0
+                    } else {
+                        command.number("time").unwrap_or(0.0).max(0.0)
+                    };
+                    let gain = command
+                        .number("vol")
+                        .map(|value| (value as f32 / 100.0).clamp(0.0, 1.0))
+                        .unwrap_or(1.0);
+                    let pan = command
+                        .number("pan")
+                        .map(|value| (value as f32 / 100.0).clamp(-1.0, 1.0));
+                    self.play_bgm(file, true, gain, milliseconds, pan).await;
+                }
+            }
+            "mbgmstop" => {
+                let milliseconds = if self.skip {
+                    0.0
+                } else {
+                    command
+                        .number("time")
+                        .unwrap_or(self.assets.config().bgm_fade_milliseconds as f64)
+                        .max(0.0)
+                };
+                self.stop_bgm_faded(milliseconds);
             }
             "bgm_fade" | "bgmfade" => {
                 let milliseconds = if self.skip {
@@ -843,15 +910,20 @@ impl Engine {
             return false;
         };
         let path = command.string("path").unwrap_or(":bg/");
-        let image = self.resolve_image(file, path);
-        let animation = image
+        let video = (command.integer("movie") == Some(1))
+            .then(|| resolve_layer_video_path(&self.assets, file, path))
+            .flatten();
+        let image = video
             .is_none()
+            .then(|| self.resolve_image(file, path))
+            .flatten();
+        let animation = (video.is_none() && image.is_none())
             .then(|| self.resolve_image_animation(file, path))
             .flatten();
-        let composite = (image.is_none() && animation.is_none())
+        let composite = (video.is_none() && image.is_none() && animation.is_none())
             .then(|| self.resolve_image_composite(file, path))
             .flatten();
-        if image.is_none() && animation.is_none() && composite.is_none() {
+        if video.is_none() && image.is_none() && animation.is_none() && composite.is_none() {
             // A missing asset must not erase either the displayed or pending scene.
             self.status = format!("Background asset not found: {path}{file}");
             self.warn_unsupported(command);
@@ -970,12 +1042,77 @@ impl Engine {
         self.finish_image_mutation(scene, source);
     }
 
+    pub(super) fn start_framed_foreground_animation(&mut self, command: &Command) {
+        let frame_name = command.string("frame").unwrap_or("frame_rt");
+        let Some(frame) = self
+            .framed_foregrounds
+            .iter_mut()
+            .find(|frame| frame.frame == frame_name)
+        else {
+            return;
+        };
+        let action = command.string("act").unwrap_or("quake");
+        if matches!(action, "停止" | "stopact") {
+            self.framed_foreground_animations.remove(frame_name);
+            return;
+        }
+        if action == "移動" {
+            frame.frame_x += command.number("x").unwrap_or(0.0) as f32;
+            frame.frame_y += command.number("y").unwrap_or(0.0) as f32;
+            frame.entry_x = -(command.number("x").unwrap_or(0.0) as f32);
+            frame.entry_y = -(command.number("y").unwrap_or(0.0) as f32);
+            frame.started = get_time();
+            frame.duration = command.number("time").unwrap_or(0.0).max(1.0) / 1000.0;
+            return;
+        }
+        let (mapped_action, default_size, multiplier) = match action {
+            "浮遊" => ("ud", 10.0, 4.0),
+            "浮遊横" => ("rlr", 10.0, 4.0),
+            "振動上" => ("びっくり", 10.0, 2.0),
+            _ => match foreground_animation_defaults(action) {
+                Some((_, size)) => (action, size, 1.0),
+                None => {
+                    self.warn_unsupported(command);
+                    return;
+                }
+            },
+        };
+        let segment_time = command.number("time").unwrap_or(2_000.0).max(1.0);
+        let loops = command.number("loop").unwrap_or(1.0).max(1.0);
+        let cycle_duration = segment_time * multiplier / 1000.0;
+        self.framed_foreground_animations.insert(
+            frame_name.to_owned(),
+            LayerAnimation {
+                id: command.integer("fg").unwrap_or_default(),
+                action: mapped_action.to_owned(),
+                started: get_time(),
+                duration: cycle_duration * loops,
+                cycle_duration,
+                size: command.number("size").unwrap_or(default_size) as f32,
+            },
+        );
+    }
+
     pub(super) fn start_foreground_animation(&mut self, command: &Command) {
         let id = command.integer("id").unwrap_or(20);
+        let action = command.string("act").unwrap_or("quake");
+        if matches!(action, "移動" | "アクション") {
+            let now = get_time();
+            let had_pending_scene = self.pending_scene_snapshot.is_some();
+            let mut scene = self.take_pending_scene();
+            if !apply_foreground_movement_to(&mut scene.foregrounds, command, now, self.skip) {
+                return;
+            }
+            if had_pending_scene {
+                self.pending_scene_snapshot = Some(scene);
+            } else {
+                self.install_scene(scene);
+            }
+            return;
+        }
         if !self.foregrounds.iter().any(|layer| layer.id == id) {
             return;
         }
-        let action = command.string("act").unwrap_or("quake");
         if matches!(action, "停止" | "stopact") {
             self.layer_animations.retain(|animation| animation.id != id);
             return;
@@ -985,19 +1122,56 @@ impl Engine {
             return;
         };
         let segment_time = command.number("time").unwrap_or(default_time).max(1.0);
-        let duration = foreground_animation_duration(action, segment_time) / 1000.0;
+        let cycle_duration = foreground_animation_duration(action, segment_time) / 1000.0;
+        let loops = command.integer("loop").unwrap_or(1);
+        let duration = if loops < 0 {
+            f64::INFINITY
+        } else {
+            cycle_duration * loops.max(1) as f64
+        };
         self.layer_animations.retain(|animation| animation.id != id);
         self.layer_animations.push(LayerAnimation {
             id,
             action: action.to_owned(),
             started: get_time(),
             duration,
-            size: command.number("size").unwrap_or(default_size) as f32,
+            cycle_duration,
+            size: command
+                .number("size")
+                .or_else(|| command.number("y"))
+                .unwrap_or(default_size) as f32,
         });
     }
 
     pub(super) fn start_background_animation(&mut self, command: &Command) {
+        let action = command.string("act").unwrap_or("quake");
+        if action == "移動" {
+            let now = get_time();
+            let had_pending_scene = self.pending_scene_snapshot.is_some();
+            let mut scene = self.take_pending_scene();
+            if !apply_background_movement_to(
+                &mut scene.base_background_layer,
+                &mut scene.background_layers,
+                command,
+                now,
+                self.skip,
+            ) {
+                return;
+            }
+            if had_pending_scene {
+                self.pending_scene_snapshot = Some(scene);
+            } else {
+                self.install_scene(scene);
+            }
+            return;
+        }
+
         let id = command.integer("id").unwrap_or(0);
+        if matches!(action, "停止" | "stopact") {
+            self.background_layer_animations
+                .retain(|animation| animation.id != id);
+            return;
+        }
         let level = command.number("lv").map(|level| level as f32);
         if !self
             .background_layers
@@ -1006,18 +1180,18 @@ impl Engine {
         {
             return;
         }
-        let action = command.string("act").unwrap_or("quake");
-        if matches!(action, "停止" | "stopact") {
-            self.background_layer_animations
-                .retain(|animation| animation.id != id);
-            return;
-        }
         let Some((default_time, default_size)) = foreground_animation_defaults(action) else {
             self.warn_unsupported(command);
             return;
         };
         let segment_time = command.number("time").unwrap_or(default_time).max(1.0);
-        let duration = foreground_animation_duration(action, segment_time) / 1000.0;
+        let cycle_duration = foreground_animation_duration(action, segment_time) / 1000.0;
+        let loops = command.integer("loop").unwrap_or(1);
+        let duration = if loops < 0 {
+            f64::INFINITY
+        } else {
+            cycle_duration * loops.max(1) as f64
+        };
         self.background_layer_animations
             .retain(|animation| animation.id != id);
         self.background_layer_animations.push(LayerAnimation {
@@ -1025,7 +1199,11 @@ impl Engine {
             action: action.to_owned(),
             started: get_time(),
             duration,
-            size: command.number("size").unwrap_or(default_size) as f32,
+            cycle_duration,
+            size: command
+                .number("size")
+                .or_else(|| command.number("y"))
+                .unwrap_or(default_size) as f32,
         });
     }
 
@@ -1098,6 +1276,7 @@ impl Engine {
         self.background = scene.background;
         self.base_background_layer = scene.base_background_layer;
         self.background_layers = scene.background_layers;
+        self.reconcile_layer_videos();
         self.foregrounds = scene.foregrounds;
         self.framed_foregrounds = scene.framed_foregrounds;
         self.layer_animations.retain(|animation| {
@@ -1110,6 +1289,66 @@ impl Engine {
                 .iter()
                 .any(|layer| layer.id == animation.id)
         });
+    }
+
+    fn reconcile_layer_videos(&mut self) {
+        let video_layers = self
+            .base_background_layer
+            .iter()
+            .chain(&self.background_layers)
+            .filter(|layer| layer.video)
+            .map(|layer| {
+                (
+                    layer.id,
+                    layer.file.clone(),
+                    layer.path.clone(),
+                    layer.video_looped,
+                )
+            })
+            .collect::<Vec<_>>();
+        self.layer_videos.retain(|id, playback| {
+            video_layers.iter().any(|(layer_id, file, path, _)| {
+                id == layer_id && &playback.file == file && &playback.path == path
+            })
+        });
+        let stage = self.stage_size();
+        let width = stage.x as u32;
+        let height = stage.y as u32;
+        for (id, file, path, looped) in video_layers {
+            if self.layer_videos.contains_key(&id) {
+                continue;
+            }
+            let Some(video_path) = resolve_layer_video_path(&self.assets, &file, &path) else {
+                continue;
+            };
+            let alpha_path = layer_video_alpha_path(&video_path);
+            let Some(decoder) = spawn_layer_video_decoder(
+                &video_path,
+                alpha_path.as_deref(),
+                width,
+                height,
+                looped,
+            ) else {
+                self.status = "FFmpeg was not found; video layers are unavailable".to_owned();
+                continue;
+            };
+            let texture = Texture2D::from_rgba8(
+                width as u16,
+                height as u16,
+                &vec![0; width as usize * height as usize * 4],
+            );
+            texture.set_filter(FilterMode::Linear);
+            self.layer_videos.insert(
+                id,
+                LayerVideoPlayback {
+                    file,
+                    path,
+                    decoder,
+                    texture,
+                    received_frame: false,
+                },
+            );
+        }
     }
 
     pub(super) fn begin_synchronous_background_transition(
@@ -1623,6 +1862,10 @@ pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> 
         // Their time argument is the duration of one leg, like the named paths.
         "ud" => Some((120.0, 10.0)),
         "rlr" => Some((120.0, 12.0)),
+        "浮遊" => Some((120.0, 10.0)),
+        "振動下" | "振動右" => Some((400.0, 10.0)),
+        "振動" => Some((400.0, 10.0)),
+        "浮遊横" => Some((100.0, 10.0)),
         "quake" => Some((450.0, 8.0)),
         _ => None,
     }
@@ -1661,8 +1904,8 @@ fn refresh_active_message_portrait(
 
 pub(super) fn foreground_animation_duration(action: &str, segment_time: f64) -> f64 {
     let multiplier = match action {
-        "びっくり" | "ジャンプ" | "ドッキリ" | "ud" => 2.0,
-        "あくび" => 4.0,
+        "びっくり" | "ジャンプ" | "ドッキリ" | "ud" | "振動下" | "振動右" => 2.0,
+        "あくび" | "浮遊" => 4.0,
         "おじぎ" => 2.5,
         "うなづく" => 2.0,
         "うんうん" => 4.0,

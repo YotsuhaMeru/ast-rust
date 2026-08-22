@@ -24,17 +24,20 @@ use self::{
         stage_camera, viewport,
     },
     media::{
-        StaffImagePart, movie_finished, resolve_movie_path_with_extension, spawn_movie_audio,
-        spawn_movie_decoder, staff_image_base, staff_image_composite, staff_roll_duration,
+        MovieDecoder, StaffImagePart, layer_video_alpha_path, movie_finished,
+        resolve_layer_video_path, resolve_movie_path_with_extension, spawn_layer_video_decoder,
+        spawn_movie_audio, spawn_movie_decoder, staff_image_base, staff_image_composite,
+        staff_roll_duration,
     },
     scene::{
         activate_image_tweens, animation_frame_at, apply_background_layer_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_animation,
-        attach_image_composite, background_layer_from_command_with_skip,
-        base_background_layer_from_command, draw_color_tone, evaluate_flag_condition,
-        evaluate_flag_expression, flash_color, framed_foreground_offset, image_layer_transform_at,
+        apply_background_movement_to, apply_foreground_movement_to, apply_framed_foreground_to,
+        attach_foreground_to_frame, attach_image_animation, attach_image_composite,
+        background_layer_from_command_with_skip, base_background_layer_from_command,
+        draw_color_tone, evaluate_flag_condition, evaluate_flag_expression, flash_color,
+        foreground_layer_transform_at, framed_foreground_offset, image_layer_transform_at,
         layer_animation_offset, layer_animation_zoom, message_portrait_file, message_portrait_path,
-        parse_hex_color, quake_offset, unsupported_warning, warning_is_new,
+        parse_hex_color, quake_offset, unsupported_warning, video_layer_origin, warning_is_new,
     },
     script::{load_script, normalize_script_name, settings_path},
     settings::Settings,
@@ -150,6 +153,10 @@ struct ImageLayer {
     animation_started: f64,
     #[serde(default)]
     composite_pieces: Vec<ImageCompositePiece>,
+    #[serde(default)]
+    video: bool,
+    #[serde(default)]
+    video_looped: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -168,6 +175,21 @@ struct ImageComposite {
     pieces: Vec<ImageCompositePiece>,
 }
 
+struct LayerVideoPlayback {
+    file: String,
+    path: String,
+    decoder: MovieDecoder,
+    texture: Texture2D,
+    received_frame: bool,
+}
+
+impl Drop for LayerVideoPlayback {
+    fn drop(&mut self) {
+        let _ = self.decoder.process.kill();
+        let _ = self.decoder.process.wait();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ImageAnimation {
     base_x: f32,
@@ -176,6 +198,10 @@ struct ImageAnimation {
     anchor_y: f32,
     frames: Vec<String>,
     frame_seconds: f64,
+}
+
+fn default_layer_zoom() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -189,6 +215,10 @@ struct Layer {
     path: String,
     x: f32,
     y: f32,
+    #[serde(default = "default_layer_zoom")]
+    zoom: f32,
+    #[serde(default)]
+    tween: ImageTween,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -237,6 +267,7 @@ struct LayerAnimation {
     action: String,
     started: f64,
     duration: f64,
+    cycle_duration: f64,
     size: f32,
 }
 
@@ -752,6 +783,7 @@ pub struct Engine {
     background: Option<String>,
     base_background_layer: Option<ImageLayer>,
     background_layers: Vec<ImageLayer>,
+    layer_videos: HashMap<i64, LayerVideoPlayback>,
     foregrounds: Vec<Layer>,
     framed_foregrounds: Vec<FramedForeground>,
     frame_render_target: Option<RenderTarget>,
@@ -762,6 +794,7 @@ pub struct Engine {
     delayed_message_events: VecDeque<DelayedMessageEvent>,
     layer_animations: Vec<LayerAnimation>,
     background_layer_animations: Vec<LayerAnimation>,
+    framed_foreground_animations: HashMap<String, LayerAnimation>,
     quake: Option<QuakeEffect>,
     flash: Option<FlashEffect>,
     transition: Option<TransitionEffect>,
@@ -839,6 +872,7 @@ impl Engine {
             background: None,
             base_background_layer: None,
             background_layers: Vec::new(),
+            layer_videos: HashMap::new(),
             foregrounds: Vec::new(),
             framed_foregrounds: Vec::new(),
             frame_render_target: None,
@@ -849,6 +883,7 @@ impl Engine {
             delayed_message_events: VecDeque::new(),
             layer_animations: Vec::new(),
             background_layer_animations: Vec::new(),
+            framed_foreground_animations: HashMap::new(),
             quake: None,
             flash: None,
             transition: None,
