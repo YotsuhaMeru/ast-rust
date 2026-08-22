@@ -87,7 +87,7 @@ pub fn read_all_asts(assets: &AssetSource) -> Result<DiagnosticReport> {
     for name in names {
         let path = assets.config().script_asset(&name);
         if !launcher_scripts.contains(&name.to_ascii_lowercase()) {
-            report.fallback(format!(
+            report.info(format!(
                 "script={name:?} launcher-hidden AST included by diagnostic traversal"
             ));
         }
@@ -102,7 +102,7 @@ pub fn read_all_asts(assets: &AssetSource) -> Result<DiagnosticReport> {
             Ok(script) => script,
             Err(_error) if is_pack_module(assets, &name) => {
                 report.summary.scripts_read += 1;
-                report.fallback(format!(
+                report.info(format!(
                     "script={name:?} data-only pack module read without execution traversal"
                 ));
                 continue;
@@ -127,15 +127,8 @@ fn inspect_script(
 ) {
     let mut command_counts = BTreeMap::<&str, usize>::new();
     for (block_index, block) in script.blocks.iter().enumerate() {
-        if block.language_key.is_none() && script.dialogue_for_block(block_index).is_some() {
-            report.fallback(format!(
-                "script={script_name:?} block={} dialogue uses block-position language lookup",
-                block_index + 1
-            ));
-        }
         let localized_choices = script.choices_for_block(block_index);
         let mut choice_number = 0usize;
-        let mut preceding_conditional_excall = false;
         for (command_index, command) in block.commands.iter().enumerate() {
             report.summary.commands_read += 1;
             *command_counts.entry(&command.name).or_default() += 1;
@@ -152,13 +145,11 @@ fn inspect_script(
                     command.arguments
                 ));
                 report.fallback(format!("{location} ignored to preserve scenario flow"));
-            } else if matches!(
-                command.name.as_str(),
-                "user" | "exdlg" | "ntclear" | "cacheclear"
-            ) || (command.name == "ex" && command.string("func") == Some("tweet"))
+            } else if matches!(command.name.as_str(), "user" | "exdlg")
+                || (command.name == "ex" && command.string("func") == Some("tweet"))
             {
                 report.fallback(format!(
-                    "{location} compatibility no-op used because native Lua/UI state is unavailable"
+                    "{location} optional native UI feature is unavailable"
                 ));
             }
 
@@ -167,20 +158,14 @@ fn inspect_script(
                 let direct_caption = command.string("text").filter(|text| *text != "select");
                 let localized_caption =
                     localized_choices.and_then(|items| items.get(choice_number - 1));
-                if localized_caption.is_none() {
-                    if let Some(caption) = direct_caption {
-                        report.fallback(format!(
-                            "{location} choice {choice_number} uses direct AST caption {caption:?}"
-                        ));
-                    } else {
-                        let destination = command
-                            .string("file")
-                            .or_else(|| command.string("label"))
-                            .unwrap_or("<choice number>");
-                        report.fallback(format!(
-                            "{location} choice {choice_number} uses destination caption {destination:?}"
-                        ));
-                    }
+                if localized_caption.is_none() && direct_caption.is_none() {
+                    let destination = command
+                        .string("file")
+                        .or_else(|| command.string("label"))
+                        .unwrap_or("<choice number>");
+                    report.fallback(format!(
+                        "{location} choice {choice_number} has no caption; destination {destination:?} will be displayed"
+                    ));
                 }
             }
 
@@ -203,15 +188,6 @@ fn inspect_script(
                         "{location} target label {label:?} was not found in the script"
                     ));
                 }
-            }
-
-            if command.name == "excall" {
-                if command.string("cond").is_none() && preceding_conditional_excall {
-                    report.fallback(format!(
-                        "{location} unconditional excall is the branch fallback"
-                    ));
-                }
-                preceding_conditional_excall |= command.string("cond").is_some();
             }
         }
     }
@@ -308,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn continues_after_errors_and_logs_all_fallback_classes() {
+    fn continues_after_errors_and_logs_actionable_fallbacks() {
         let root = fixture(&[
             (
                 "gamestart.ast",
@@ -325,11 +301,11 @@ mod tests {
         assert_eq!(report.summary.scripts_found, 3);
         assert_eq!(report.summary.scripts_read, 2);
         assert_eq!(report.summary.errors, 1);
-        assert!(report.summary.fallbacks >= 4);
+        assert_eq!(report.summary.fallbacks, 3);
         assert!(rendered.contains("launcher-hidden AST"));
-        assert!(rendered.contains("block-position language lookup"));
-        assert!(rendered.contains("destination caption"));
-        assert!(rendered.contains("branch fallback"));
+        assert!(!rendered.contains("block-position language lookup"));
+        assert!(rendered.contains("choice 1 has no caption"));
+        assert!(!rendered.contains("branch fallback"));
         assert!(rendered.contains("arguments=Table"));
         assert!(rendered.contains("unsupported command"));
         assert!(rendered.contains("target script \"missing\" was not found"));
@@ -350,7 +326,7 @@ mod tests {
         assert_eq!(report.summary.warnings, 0);
         assert!(!rendered.contains("unsupported command"));
         assert!(!rendered.contains("target script \"scene\" was not found"));
-        assert!(rendered.contains("compatibility no-op"));
+        assert!(rendered.contains("optional native UI feature"));
         fs::remove_dir_all(root).unwrap();
     }
 
