@@ -94,9 +94,14 @@ impl AssetSource {
             external_root,
         }));
         const TABLE_PATH: &str = "system/table/list_windows.tbl";
+        const JAPANESE_TABLE_PATH: &str = "system/table/list_windows_ja.tbl";
         if source.contains(TABLE_PATH) {
             let table = source.read_string(TABLE_PATH)?;
-            let config = GameConfig::from_table_source(&table, TABLE_PATH)?;
+            let mut config = GameConfig::from_table_source(&table, TABLE_PATH)?;
+            if source.contains(JAPANESE_TABLE_PATH) {
+                let language_table = source.read_string(JAPANESE_TABLE_PATH)?;
+                config.apply_language_table_source(&language_table, JAPANESE_TABLE_PATH, "ja")?;
+            }
             Rc::get_mut(&mut source.0)
                 .expect("new asset source must be uniquely owned")
                 .config = config;
@@ -156,6 +161,13 @@ impl AssetSource {
     pub fn read_string(&self, path: &str) -> Result<String> {
         String::from_utf8(self.read(path)?)
             .with_context(|| format!("asset is not valid UTF-8: {path}"))
+    }
+
+    pub fn read_shift_jis_string(&self, path: &str) -> Result<String> {
+        let bytes = self.read(path)?;
+        let (source, had_errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(&bytes);
+        anyhow::ensure!(!had_errors, "asset is not valid Shift-JIS: {path}");
+        Ok(source.into_owned())
     }
 
     pub fn list_scripts(&self) -> Result<Vec<String>> {

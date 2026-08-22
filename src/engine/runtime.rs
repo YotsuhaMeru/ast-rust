@@ -26,7 +26,10 @@ impl Engine {
         }
         if is_mouse_button_pressed(MouseButton::Left)
             && let Some(button) = self.external_link_button.as_ref()
-            && button.rect.contains(mouse_stage_position())
+            && button.rect.contains(mouse_stage_position(
+                self.stage_size().x,
+                self.stage_size().y,
+            ))
             && let Err(error) = open_external_url(&button.url)
         {
             self.status = format!("Failed to open external link: {error}");
@@ -67,7 +70,12 @@ impl Engine {
             i32::from(is_key_pressed(KeyCode::Down)) - i32::from(is_key_pressed(KeyCode::Up));
         if direction != 0 {
             self.focused_choice = if let Some(map) = &self.external_map {
-                move_external_map_focus(self.focused_choice, &map.markers, direction)
+                move_external_map_focus_with_layout(
+                    self.focused_choice,
+                    &map.markers,
+                    direction,
+                    &map.layout,
+                )
             } else {
                 move_choice_focus(self.focused_choice, self.choices.len(), direction)
             };
@@ -97,7 +105,8 @@ impl Engine {
         if is_key_pressed(KeyCode::Down) {
             ui.selected = (ui.selected + 1).min(ITEM_COUNT - 1);
         }
-        let mouse = mouse_stage_position();
+        let stage = self.stage_size();
+        let mouse = mouse_stage_position(stage.x, stage.y);
         for index in 0..ITEM_COUNT {
             let row = Rect::new(300.0, 142.0 + index as f32 * 57.0, 680.0, 48.0);
             if row.contains(mouse) {
@@ -240,10 +249,10 @@ impl Engine {
         }
         let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
         let external_link_clicked = mouse_clicked
-            && self
-                .external_link_button
-                .as_ref()
-                .is_some_and(|button| button.rect.contains(mouse_stage_position()));
+            && self.external_link_button.as_ref().is_some_and(|button| {
+                let stage = self.stage_size();
+                button.rect.contains(mouse_stage_position(stage.x, stage.y))
+            });
         let clicked = is_key_pressed(KeyCode::Space)
             || is_key_pressed(KeyCode::Enter)
             || (mouse_clicked && !external_link_clicked);
@@ -418,7 +427,10 @@ impl Engine {
                 let milliseconds = if self.skip {
                     0.0
                 } else {
-                    command.number("time").unwrap_or(1_500.0).max(0.0)
+                    command
+                        .number("time")
+                        .unwrap_or(self.assets.config().bgm_fade_milliseconds as f64)
+                        .max(0.0)
                 };
                 if command.integer("stop") == Some(1) {
                     self.stop_bgm_faded(milliseconds);
@@ -447,7 +459,10 @@ impl Engine {
                 let milliseconds = if self.skip {
                     0.0
                 } else {
-                    command.number("time").unwrap_or(1_500.0).max(0.0)
+                    command
+                        .number("time")
+                        .unwrap_or(self.assets.config().bgm_fade_milliseconds as f64)
+                        .max(0.0)
                 };
                 let gain = command
                     .number("vol")
@@ -523,18 +538,26 @@ impl Engine {
             "select" => {
                 if command.is_external_map_select() {
                     self.pending_choices.clear();
-                    let (choices, markers) = external_map_content(&self.flags);
+                    let composite_path =
+                        crate::config::join(&self.assets.config().ui_directory("ja"), "mw/map.ipt");
+                    let composite_source = self.assets.read_shift_jis_string(&composite_path).ok();
+                    let layout = ExternalMapLayout::from_metadata(
+                        self.assets.config(),
+                        composite_source.as_deref(),
+                    );
+                    let (choices, markers) = external_map_content_with_layout(&self.flags, &layout);
                     self.choices = choices;
                     self.focused_choice = None;
                     self.choice_mouse_position = None;
-                    let background = self.assets.config().ui_asset("ja", "mw/mapbg");
-                    let sprites = self.assets.config().ui_asset("ja", "mw/map");
+                    let background = self.assets.config().ui_asset("ja", &layout.background_file);
+                    let sprites = self.assets.config().ui_asset("ja", &layout.sprites_file);
                     self.external_map = (self.assets.contains(&background)
                         && self.assets.contains(&sprites))
                     .then_some(ExternalMapState {
                         background,
                         sprites,
                         markers,
+                        layout,
                     });
                     if self.choices.is_empty() {
                         self.stop_all_audio();
@@ -736,8 +759,7 @@ impl Engine {
         let mut scene = self.take_pending_scene();
         if let Some(mut layer) = background_layer_from_command_with_skip(command, self.skip) {
             if let Some(animation) = animation {
-                layer.animation_frames = animation.frames;
-                layer.animation_frame_seconds = animation.frame_seconds;
+                attach_image_animation(&mut layer, command, animation);
             }
             if let Some(composite) = composite {
                 attach_image_composite(&mut layer, command, composite);
@@ -745,8 +767,7 @@ impl Engine {
             apply_background_layer_to(&mut scene.background_layers, layer);
         } else if let Some(mut layer) = base_background_layer_from_command(command, self.skip) {
             if let Some(animation) = animation {
-                layer.animation_frames = animation.frames;
-                layer.animation_frame_seconds = animation.frame_seconds;
+                attach_image_animation(&mut layer, command, animation);
             }
             if let Some(composite) = composite {
                 attach_image_composite(&mut layer, command, composite);
@@ -789,6 +810,7 @@ impl Engine {
                 &mut scene.framed_foregrounds,
                 &mut scene.foregrounds,
                 character,
+                self.stage_size().x / 2.0,
             );
         }
         if immediate {
@@ -809,6 +831,7 @@ impl Engine {
             self.take_pending_scene()
         };
         if !apply_framed_foreground_to(
+            self.assets.config(),
             &mut scene.framed_foregrounds,
             &mut scene.foregrounds,
             command,
@@ -988,7 +1011,9 @@ impl Engine {
         command: &Command,
         now: f64,
     ) -> bool {
-        let duration = background_transition_duration(command, self.skip);
+        let default_milliseconds = self.assets.config().background_fade_milliseconds as f64;
+        let default_vague = self.assets.config().transition_vague as f64;
+        let duration = background_transition_duration(command, self.skip, default_milliseconds);
         let post_wait = background_transition_post_wait(command, self.skip);
         if duration == 0.0 {
             self.transition = None;
@@ -1010,10 +1035,7 @@ impl Engine {
             source,
             kind,
             duration,
-            vague: command
-                .number("vague")
-                .unwrap_or(f64::from(DEFAULT_TRANSITION_VAGUE))
-                .max(0.0) as f32,
+            vague: command.number("vague").unwrap_or(default_vague).max(0.0) as f32,
             input: TransitionInput::Enabled,
             post_wait,
             blocking: true,
@@ -1026,12 +1048,13 @@ impl Engine {
         if self.skip {
             self.transition = None;
         } else {
+            let config = self.assets.config();
             self.transition = Some(TransitionEffect {
                 started: now,
                 source,
                 kind: TransitionKind::CrossFade,
-                duration: DEFAULT_TRANSITION_MILLISECONDS / 1000.0,
-                vague: DEFAULT_TRANSITION_VAGUE,
+                duration: milliseconds_to_seconds(config.foreground_transition_milliseconds as f64),
+                vague: config.transition_vague.max(0) as f32,
                 input: TransitionInput::Enabled,
                 post_wait: 0.0,
                 blocking: false,
@@ -1061,8 +1084,12 @@ impl Engine {
         };
         self.install_scene(visible);
 
-        let duration =
-            transition_duration(command.number("time").or_else(|| command.number("fade")));
+        let default_milliseconds = self.assets.config().foreground_transition_milliseconds as f64;
+        let default_vague = self.assets.config().transition_vague as f64;
+        let duration = transition_duration(
+            command.number("time").or_else(|| command.number("fade")),
+            default_milliseconds,
+        );
         let input = transition_input(command.integer("input"));
         let immediate = command.integer("type") == Some(0)
             || duration == 0.0
@@ -1092,10 +1119,7 @@ impl Engine {
             source,
             kind,
             duration,
-            vague: command
-                .number("vague")
-                .unwrap_or(f64::from(DEFAULT_TRANSITION_VAGUE))
-                .max(0.0) as f32,
+            vague: command.number("vague").unwrap_or(default_vague).max(0.0) as f32,
             input,
             post_wait: milliseconds_to_seconds(command.number("wait").unwrap_or(0.0)),
             blocking: true,
@@ -1288,8 +1312,8 @@ pub(super) fn milliseconds_to_seconds(milliseconds: f64) -> f64 {
     milliseconds.max(0.0) / 1000.0
 }
 
-pub(super) fn transition_duration(milliseconds: Option<f64>) -> f64 {
-    milliseconds_to_seconds(milliseconds.unwrap_or(DEFAULT_TRANSITION_MILLISECONDS))
+pub(super) fn transition_duration(milliseconds: Option<f64>, default_milliseconds: f64) -> f64 {
+    milliseconds_to_seconds(milliseconds.unwrap_or(default_milliseconds))
 }
 
 pub(super) fn transition_input(input: Option<i64>) -> TransitionInput {
@@ -1348,10 +1372,12 @@ pub(super) fn background_command_is_synchronous(command: &Command) -> bool {
         == 1
 }
 
-pub(super) fn background_transition_duration(command: &Command, skipped: bool) -> f64 {
-    let milliseconds = command
-        .number("time")
-        .unwrap_or(DEFAULT_TRANSITION_MILLISECONDS);
+pub(super) fn background_transition_duration(
+    command: &Command,
+    skipped: bool,
+    default_milliseconds: f64,
+) -> f64 {
+    let milliseconds = command.number("time").unwrap_or(default_milliseconds);
     if skipped || command.integer("notrans") == Some(1) || milliseconds < 2.0 {
         0.0
     } else {

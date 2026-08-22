@@ -25,7 +25,9 @@ impl Engine {
         }
         self.message_visible = false;
 
-        let Some(mut decoder) = spawn_movie_decoder(&path) else {
+        let stage = self.stage_size();
+        let (movie_width, movie_height) = self.movie_dimensions();
+        let Some(mut decoder) = spawn_movie_decoder(&path, movie_width, movie_height) else {
             self.status = "FFmpeg was not found; movie playback is unavailable".to_owned();
             eprintln!(
                 "[WARN] game={:?} unable to start FFmpeg for movie {:?}; install FFmpeg or place ffmpeg.exe beside the runtime",
@@ -36,8 +38,12 @@ impl Engine {
             return false;
         };
         let mut audio = spawn_movie_audio(&path);
-        let texture =
-            Texture2D::from_rgba8(STAGE_W as u16, STAGE_H as u16, &vec![0; MOVIE_FRAME_BYTES]);
+        let frame_bytes = movie_width as usize * movie_height as usize * 4;
+        let texture = Texture2D::from_rgba8(
+            movie_width as u16,
+            movie_height as u16,
+            &vec![0; frame_bytes],
+        );
         texture.set_filter(FilterMode::Linear);
         let mut received_frame = false;
         let input_skipped = loop {
@@ -47,8 +53,8 @@ impl Engine {
                     Ok(frame) => {
                         texture.update(&Image {
                             bytes: frame,
-                            width: STAGE_W as u16,
-                            height: STAGE_H as u16,
+                            width: movie_width as u16,
+                            height: movie_height as u16,
                         });
                         received_frame = true;
                     }
@@ -62,14 +68,14 @@ impl Engine {
 
             clear_background(BLACK);
             if received_frame {
-                set_camera(&stage_camera());
+                set_camera(&stage_camera(stage.x, stage.y));
                 draw_texture_ex(
                     &texture,
                     0.0,
                     0.0,
                     WHITE,
                     DrawTextureParams {
-                        dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                        dest_size: Some(stage),
                         ..Default::default()
                     },
                 );
@@ -104,32 +110,37 @@ impl Engine {
             self.status = format!("Unknown staff-roll route: {character}");
             return;
         };
-        let base = crate::config::join(&self.assets.config().image_directory("staff"), "ja");
-        let background_keys = staff_image_parts(&self.assets, &base, spec.background, 2);
-        let text_keys = staff_image_parts(&self.assets, &base, spec.text, 4);
-        if background_keys.is_empty() || text_keys.is_empty() {
-            self.status = format!("Staff-roll assets not found for {character}");
+        let base = staff_image_base(self.assets.config(), "ja");
+        let Some(background) = staff_image_composite(&self.assets, &base, spec.background) else {
+            self.status =
+                format!("Staff-roll background metadata or assets not found for {character}");
             return;
-        }
+        };
+        let Some(text) = staff_image_composite(&self.assets, &base, spec.text) else {
+            self.status = format!("Staff-roll text metadata or assets not found for {character}");
+            return;
+        };
 
         self.stop_all_audio();
         self.message_visible = false;
         self.dialogue = None;
-        let duration = staff_roll_duration(&self.assets, spec.bgm)
+        let bgm = staff_roll_bgm(self.assets.config(), spec).to_owned();
+        let duration = staff_roll_duration(&self.assets, &bgm)
             .unwrap_or(240.0)
             .max(1.0);
-        self.play_bgm(spec.bgm, false, 0.75, 0.0, None).await;
+        self.play_bgm(&bgm, false, 0.75, 0.0, None).await;
         let started = get_time();
+        let stage = self.stage_size();
 
         loop {
             let progress = ((get_time() - started) / duration).clamp(0.0, 1.0) as f32;
             clear_background(BLACK);
-            set_camera(&stage_camera());
-            let background_y = (STAGE_H - spec.background_height) * (1.0 - progress);
-            self.draw_staff_parts(&background_keys, background_y).await;
-            let text_y = STAGE_H + (STAGE_H - spec.text_height - STAGE_H) * progress;
-            self.draw_staff_parts(&text_keys, text_y).await;
-            draw_rectangle(0.0, 0.0, STAGE_W, 30.0, Color::new(0.0, 0.0, 0.0, 0.45));
+            set_camera(&stage_camera(stage.x, stage.y));
+            let background_y = (stage.y - background.height) * (1.0 - progress);
+            self.draw_staff_parts(&background.parts, background_y).await;
+            let text_y = stage.y - text.height * progress;
+            self.draw_staff_parts(&text.parts, text_y).await;
+            draw_rectangle(0.0, 0.0, stage.x, 30.0, Color::new(0.0, 0.0, 0.0, 0.45));
             draw_text_ex(
                 "Staff roll  [Enter/Space/Click/Esc] Skip",
                 12.0,
@@ -156,10 +167,10 @@ impl Engine {
         self.status = format!("{character} staff roll finished");
     }
 
-    pub(super) async fn draw_staff_parts(&mut self, keys: &[String], origin_y: f32) {
-        for (index, key) in keys.iter().enumerate() {
-            if let Some(texture) = self.texture(key).await {
-                draw_texture(&texture, 0.0, origin_y + index as f32 * 4096.0, WHITE);
+    pub(super) async fn draw_staff_parts(&mut self, parts: &[StaffImagePart], origin_y: f32) {
+        for part in parts {
+            if let Some(texture) = self.texture(&part.key).await {
+                draw_texture(&texture, part.x, origin_y + part.y, WHITE);
             }
         }
     }

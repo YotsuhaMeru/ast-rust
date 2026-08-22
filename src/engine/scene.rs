@@ -74,6 +74,26 @@ fn image_layer_from_command(command: &Command, id: i64, skipped: bool) -> Option
     })
 }
 
+pub(super) fn attach_image_animation(
+    layer: &mut ImageLayer,
+    command: &Command,
+    animation: ImageAnimation,
+) {
+    // anime_full commands place the descriptor's anchor at bx/by. ImageLayer's
+    // renderer stores a top-left base, so translate the descriptor geometry
+    // here rather than treating the anchor position as a raw draw position.
+    layer.base_x += animation.base_x - animation.anchor_x;
+    layer.base_y += animation.base_y - animation.anchor_y;
+    if command.number("ax").is_none() {
+        layer.anchor_x = animation.anchor_x;
+    }
+    if command.number("ay").is_none() {
+        layer.anchor_y = animation.anchor_y;
+    }
+    layer.animation_frames = animation.frames;
+    layer.animation_frame_seconds = animation.frame_seconds;
+}
+
 pub(super) fn attach_image_composite(
     layer: &mut ImageLayer,
     command: &Command,
@@ -264,6 +284,7 @@ pub(super) fn apply_foreground_to(
 }
 
 pub(super) fn framed_foreground_from_command(
+    config: &crate::config::GameConfig,
     command: &Command,
     now: f64,
 ) -> Option<FramedForeground> {
@@ -271,12 +292,16 @@ pub(super) fn framed_foreground_from_command(
         return None;
     }
     let frame = command.string("frame").unwrap_or("frame_rt");
-    frame_center_x(frame)?;
-    let entry_x = match command.string("disp").unwrap_or("none") {
-        "出左" => 80.0,
-        "出右" => -80.0,
-        _ => 0.0,
-    };
+    let frame_record = config.foreground_frame(frame);
+    let (center_x, center_y) = frame_record
+        .map(|record| {
+            (
+                record.integer("fx").unwrap_or(config.stage_width / 2) as f32,
+                record.integer("fy").unwrap_or(config.stage_height / 2) as f32,
+            )
+        })
+        .or_else(|| legacy_frame_center(frame))?;
+    let entry = config.foreground_frame(command.string("disp").unwrap_or("none"));
     Some(FramedForeground {
         frame: frame.to_owned(),
         character: command.string("ch").map(str::to_owned),
@@ -293,12 +318,29 @@ pub(super) fn framed_foreground_from_command(
             .to_owned(),
         foreground: None,
         started: now,
-        duration: command.number("time").unwrap_or(250.0).max(1.0) / 1000.0,
-        entry_x,
+        duration: command
+            .number("time")
+            .unwrap_or(config.foreground_fade_milliseconds as f64)
+            .max(1.0)
+            / 1000.0,
+        entry_x: entry.and_then(|record| record.integer("x")).map_or_else(
+            || match command.string("disp").unwrap_or("none") {
+                "出左" => 80.0,
+                "出右" => -80.0,
+                _ => 0.0,
+            },
+            |value| value as f32,
+        ),
+        entry_y: entry
+            .and_then(|record| record.integer("y"))
+            .map_or(0.0, |value| value as f32),
+        center_x,
+        center_y,
     })
 }
 
 pub(super) fn apply_framed_foreground_to(
+    config: &crate::config::GameConfig,
     framed: &mut Vec<FramedForeground>,
     foregrounds: &mut Vec<Layer>,
     command: &Command,
@@ -321,7 +363,7 @@ pub(super) fn apply_framed_foreground_to(
         });
         return changed;
     }
-    let Some(new_frame) = framed_foreground_from_command(command, now) else {
+    let Some(new_frame) = framed_foreground_from_command(config, command, now) else {
         return false;
     };
     if let Some(existing) = framed.iter_mut().find(|item| item.frame == frame) {
@@ -336,6 +378,7 @@ pub(super) fn attach_foreground_to_frame(
     framed: &mut [FramedForeground],
     foregrounds: &mut Vec<Layer>,
     character: &str,
+    stage_center_x: f32,
 ) -> bool {
     let Some(frame) = framed
         .iter_mut()
@@ -350,22 +393,22 @@ pub(super) fn attach_foreground_to_frame(
         return false;
     };
     let mut layer = foregrounds.remove(index);
-    layer.x += frame_center_x(&frame.frame).unwrap_or(STAGE_W / 2.0) - STAGE_W / 2.0;
+    layer.x += frame.center_x - stage_center_x;
     frame.foreground = Some(layer);
     true
 }
 
-pub(super) fn frame_center_x(frame: &str) -> Option<f32> {
+fn legacy_frame_center(frame: &str) -> Option<(f32, f32)> {
     match frame {
-        "frame_ctr" => Some(960.0),
-        "frame_rts" => Some(1100.0),
+        "frame_ctr" => Some((960.0, 360.0)),
+        "frame_rts" => Some((1100.0, 360.0)),
         _ => None,
     }
 }
 
-pub(super) fn framed_foreground_offset(frame: &FramedForeground, now: f64) -> f32 {
+pub(super) fn framed_foreground_offset(frame: &FramedForeground, now: f64) -> Vec2 {
     let progress = ((now - frame.started) / frame.duration).clamp(0.0, 1.0) as f32;
-    frame.entry_x * (1.0 - progress)
+    vec2(frame.entry_x, frame.entry_y) * (1.0 - progress)
 }
 
 pub(super) fn message_portrait_path(path: &str) -> String {
@@ -526,14 +569,14 @@ pub(super) fn flash_color(effect: FlashEffect, now: f64) -> Option<Color> {
     ))
 }
 
-pub(super) fn draw_color_tone(tone: &ColorTone) {
+pub(super) fn draw_color_tone(tone: &ColorTone, stage_width: f32, stage_height: f32) {
     let color = match tone {
         ColorTone::Gray => Color::new(0.3, 0.3, 0.3, 0.34),
         ColorTone::Sepia(color) => Color::new(color.r, color.g * 0.75, color.b * 0.45, 0.30),
         ColorTone::Negative => Color::new(1.0, 1.0, 1.0, 0.38),
         ColorTone::Multiply(color) => Color::new(color.r, color.g, color.b, 0.28),
     };
-    draw_rectangle(0.0, 0.0, STAGE_W, STAGE_H, color);
+    draw_rectangle(0.0, 0.0, stage_width, stage_height, color);
 }
 
 pub(super) fn parse_hex_color(value: &str) -> Color {

@@ -5,10 +5,10 @@ pub(super) struct Viewport;
 pub(super) fn viewport() -> Viewport {
     Viewport
 }
-pub(super) fn mouse_stage_position() -> Vec2 {
+pub(super) fn mouse_stage_position(stage_width: f32, stage_height: f32) -> Vec2 {
     vec2(
-        mouse_position().0 * STAGE_W / screen_width(),
-        mouse_position().1 * STAGE_H / screen_height(),
+        mouse_position().0 * stage_width / screen_width(),
+        mouse_position().1 * stage_height / screen_height(),
     )
 }
 
@@ -48,10 +48,10 @@ pub(super) fn png_position(bytes: &[u8]) -> Option<Vec2> {
     None
 }
 
-pub(super) fn stage_camera() -> Camera2D {
+pub(super) fn stage_camera(stage_width: f32, stage_height: f32) -> Camera2D {
     Camera2D {
-        target: vec2(STAGE_W / 2.0, STAGE_H / 2.0),
-        zoom: vec2(2.0 / STAGE_W, 2.0 / STAGE_H),
+        target: vec2(stage_width / 2.0, stage_height / 2.0),
+        zoom: vec2(2.0 / stage_width, 2.0 / stage_height),
         ..Default::default()
     }
 }
@@ -156,6 +156,10 @@ pub(super) fn parse_image_animation(source: &str) -> Option<ImageAnimation> {
         return None;
     }
     Some(ImageAnimation {
+        base_x: base.number("x").unwrap_or(0.0) as f32,
+        base_y: base.number("y").unwrap_or(0.0) as f32,
+        anchor_x: base.number("ax").unwrap_or(0.0) as f32,
+        anchor_y: base.number("ay").unwrap_or(0.0) as f32,
         frames,
         frame_seconds: base.number("time").unwrap_or(100.0).max(1.0) / 1000.0,
     })
@@ -191,11 +195,246 @@ pub(super) fn parse_image_composite(source: &str) -> Option<ImageComposite> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DialogueSprite {
+    pub(super) key: String,
+    pub(super) destination: Rect,
+    pub(super) source: Rect,
+    pub(super) frames: usize,
+    pub(super) frame_milliseconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DialogueLayout {
+    pub(super) window: Rect,
+    pub(super) window_sprite: Option<DialogueSprite>,
+    pub(super) body_left: f32,
+    pub(super) body_top: f32,
+    pub(super) body_width: f32,
+    pub(super) body_font_size: u16,
+    pub(super) body_ruby_size: u16,
+    pub(super) body_baseline_offset: f32,
+    pub(super) body_line_height: f32,
+    pub(super) body_kerning: f32,
+    pub(super) body_color: Color,
+    pub(super) body_outline_color: Option<Color>,
+    pub(super) body_shadow_color: Option<Color>,
+    pub(super) speaker: Rect,
+    pub(super) speaker_sprite: Option<DialogueSprite>,
+    pub(super) speaker_font_size: u16,
+    pub(super) speaker_baseline_offset: f32,
+    pub(super) speaker_color: Color,
+    pub(super) speaker_outline_color: Option<Color>,
+    pub(super) speaker_shadow_color: Option<Color>,
+    pub(super) glyph: Rect,
+    pub(super) glyph_sprite: Option<DialogueSprite>,
+    pub(super) portrait_offset: Vec2,
+}
+
+impl DialogueLayout {
+    pub(super) fn from_config(config: &crate::config::GameConfig) -> Self {
+        let window = config.message_window_entry("bg01");
+        let body = config.font("adv01");
+        let speaker_window = config.message_window_entry("name");
+        // Raspberry calls its name font `name01`, while Hamidashi uses
+        // localized `fgname`. Both are native dialogue-name definitions.
+        let speaker_font = config.font("name01").or_else(|| config.font("fgname"));
+        let glyph = config.message_window_entry("glyph01");
+        let portrait = config.message_window_entry("face");
+
+        let window_rect = Rect::new(
+            record_number(window, "x", 45.0),
+            record_number(window, "y", 515.0),
+            record_number(window, "w", 1190.0),
+            record_number(window, "h", 170.0),
+        );
+        let configured_body_font_size = record_u16(body, "size", 28);
+        let ruby_size = record_u16(body, "rubysize", 0);
+        let body_style = body.and_then(|record| record.string("style")).unwrap_or("");
+        let configured_speaker_font_size = record_u16(speaker_font, "size", 27);
+        let speaker_top_spacing = record_number(speaker_font, "spacetop", 0.0);
+        // Like body text, Artemis spacing participates in the font cell rather
+        // than scaling the glyph. Hamidashi's fgname uses spacetop=-11, so its
+        // 50 px line box contains a 39 px glyph. Raspberry's positive spacing
+        // only moves its 36 px glyph downward and must not enlarge it.
+        let speaker_font_size = (f32::from(configured_speaker_font_size)
+            + speaker_top_spacing.min(0.0))
+        .round()
+        .max(1.0) as u16;
+        let top_spacing = record_number(body, "spacetop", 0.0);
+        let middle_spacing = record_number(body, "spacemiddle", 0.0);
+        let bottom_spacing = record_number(body, "spacebottom", 0.0);
+        // Artemis' `size` describes the body portion of a ruby-aware line box.
+        // A negative ruby/body gap overlaps that box and therefore reduces the
+        // body raster cell. Passing the unadjusted value to Macroquad treats the
+        // complete cell as glyph height, which enlarges text in every title.
+        let body_font_size = (f32::from(configured_body_font_size) + middle_spacing.min(0.0))
+            .round()
+            .max(1.0) as u16;
+        // `top` is the top of Artemis' line box. Its baseline includes the
+        // configured body size, even when the raster font is reduced to model
+        // a negative ruby/body gap. Using the reduced raster size here shifts
+        // both supported games upward by exactly `-spacemiddle` pixels.
+        let body_baseline_offset = top_spacing
+            + f32::from(ruby_size)
+            + middle_spacing
+            + f32::from(configured_body_font_size);
+        let body_line_height = (top_spacing
+            + f32::from(ruby_size)
+            + middle_spacing
+            + f32::from(configured_body_font_size)
+            + bottom_spacing)
+            .max(1.0);
+        Self {
+            window: window_rect,
+            window_sprite: dialogue_sprite(config, window, window, false),
+            body_left: record_number(body, "left", 82.0),
+            body_top: record_number(body, "top", 548.0),
+            body_width: record_number(body, "width", 1090.0),
+            body_font_size,
+            body_ruby_size: ruby_size,
+            body_baseline_offset,
+            body_line_height,
+            body_kerning: record_number(body, "kerning", 0.0),
+            body_color: record_color(body, "color", WHITE),
+            body_outline_color: body_style
+                .split(',')
+                .any(|style| style.trim() == "outline")
+                .then(|| record_color(body, "outlinecolor", BLACK)),
+            body_shadow_color: body_style
+                .split(',')
+                .any(|style| style.trim() == "shadow")
+                .then(|| record_color(body, "shadowcolor", BLACK)),
+            speaker: Rect::new(
+                record_number(
+                    speaker_font.or(speaker_window),
+                    "left",
+                    record_number(speaker_window, "x", 75.0),
+                ),
+                record_number(
+                    speaker_font.or(speaker_window),
+                    "top",
+                    record_number(speaker_window, "y", 490.0),
+                ),
+                record_number(
+                    speaker_font.or(speaker_window),
+                    "width",
+                    record_number(speaker_window, "w", 260.0),
+                ),
+                record_number(speaker_window, "h", 48.0),
+            ),
+            speaker_sprite: dialogue_sprite(config, speaker_window, speaker_window, false),
+            speaker_font_size,
+            speaker_baseline_offset: speaker_top_spacing + f32::from(configured_speaker_font_size),
+            speaker_color: record_color(speaker_font, "color", WHITE),
+            speaker_outline_color: font_effect_color(speaker_font, "outline", "outlinecolor"),
+            speaker_shadow_color: font_effect_color(speaker_font, "shadow", "shadowcolor"),
+            glyph: Rect::new(
+                record_number(glyph, "x", 1180.0),
+                record_number(glyph, "y", 638.0),
+                record_number(glyph, "w", 22.0),
+                record_number(glyph, "h", 22.0),
+            ),
+            glyph_sprite: dialogue_sprite(config, glyph, glyph, true),
+            portrait_offset: vec2(
+                record_number(portrait, "x", 0.0),
+                record_number(portrait, "y", 420.0),
+            ),
+        }
+    }
+}
+
+fn dialogue_sprite(
+    config: &crate::config::GameConfig,
+    record: Option<&crate::config::TableRecord>,
+    geometry: Option<&crate::config::TableRecord>,
+    animated: bool,
+) -> Option<DialogueSprite> {
+    let record = record?;
+    let geometry = geometry?;
+    let file = record.string("file")?;
+    let width = record_number(Some(geometry), "w", 0.0);
+    let height = record_number(Some(geometry), "h", 0.0);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let source = record
+        .string("clip")
+        .and_then(parse_clip)
+        .unwrap_or(Rect::new(0.0, 0.0, width, height));
+    Some(DialogueSprite {
+        key: config.ui_asset("ja", file),
+        destination: Rect::new(
+            record_number(Some(geometry), "x", 0.0),
+            record_number(Some(geometry), "y", 0.0),
+            width,
+            height,
+        ),
+        source,
+        frames: if animated {
+            record
+                .integer("loop")
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or_default()
+                + 1
+        } else {
+            1
+        },
+        frame_milliseconds: record_number(Some(record), "time", 100.0).max(1.0) as f64,
+    })
+}
+
+fn parse_clip(value: &str) -> Option<Rect> {
+    let values = value
+        .split(',')
+        .map(|part| part.trim().parse::<f32>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    (values.len() == 4).then(|| Rect::new(values[0], values[1], values[2], values[3]))
+}
+
+fn record_number(record: Option<&crate::config::TableRecord>, field: &str, fallback: f32) -> f32 {
+    record
+        .and_then(|record| record.integer(field))
+        .map_or(fallback, |value| value as f32)
+}
+
+fn record_u16(record: Option<&crate::config::TableRecord>, field: &str, fallback: u16) -> u16 {
+    record
+        .and_then(|record| record.integer(field))
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(fallback)
+}
+
+fn record_color(
+    record: Option<&crate::config::TableRecord>,
+    field: &str,
+    fallback: Color,
+) -> Color {
+    record
+        .and_then(|record| record.string(field))
+        .map_or(fallback, super::scene::parse_hex_color)
+}
+
+fn font_effect_color(
+    record: Option<&crate::config::TableRecord>,
+    effect: &str,
+    color_field: &str,
+) -> Option<Color> {
+    let record = record?;
+    record
+        .string("style")?
+        .split(',')
+        .any(|style| style.trim() == effect)
+        .then(|| record_color(Some(record), color_field, BLACK))
+}
+
 pub(super) fn draw_dialogue(
     line: &Dialogue,
     font: Option<&Font>,
-    has_portrait: bool,
+    layout: &DialogueLayout,
     visible_characters: usize,
+    chrome: (bool, bool, bool, bool),
 ) {
     let mut visible_line = line.clone();
     visible_line.text = line.text.chars().take(visible_characters).collect();
@@ -206,48 +445,65 @@ pub(super) fn draw_dialogue(
         .font_spans
         .retain(|span| span.end <= visible_characters);
     let line = &visible_line;
-    draw_rectangle(
-        45.0,
-        515.0,
-        1190.0,
-        170.0,
-        Color::new(0.025, 0.035, 0.07, 0.9),
-    );
-    draw_rectangle_lines(
-        45.0,
-        515.0,
-        1190.0,
-        170.0,
-        2.0,
-        Color::new(0.7, 0.8, 1.0, 0.9),
-    );
-    let text_left = if has_portrait { 335.0 } else { 82.0 };
-    if !line.speaker.is_empty() {
-        let speaker_left = if has_portrait { 330.0 } else { 75.0 };
+    if !chrome.0 {
         draw_rectangle(
-            speaker_left,
-            490.0,
-            260.0,
-            48.0,
-            Color::new(0.08, 0.15, 0.3, 0.96),
+            layout.window.x,
+            layout.window.y,
+            layout.window.w,
+            layout.window.h,
+            Color::new(0.025, 0.035, 0.07, 0.9),
         );
-        draw_text_center(
-            &line.speaker,
-            speaker_left + 130.0,
-            523.0,
-            27.0,
-            font,
-            WHITE,
+        draw_rectangle_lines(
+            layout.window.x,
+            layout.window.y,
+            layout.window.w,
+            layout.window.h,
+            2.0,
+            Color::new(0.7, 0.8, 1.0, 0.9),
         );
     }
-    let text_width = 1172.0 - text_left;
-    const TEXT_TOP: f32 = 548.0;
-    const TEXT_BOTTOM: f32 = 668.0;
-    let mut font_size = 28_u16;
+    if !line.speaker.is_empty() && !chrome.3 {
+        if !chrome.1 {
+            draw_rectangle(
+                layout.speaker.x,
+                layout.speaker.y,
+                layout.speaker.w,
+                layout.speaker.h,
+                Color::new(0.08, 0.15, 0.3, 0.96),
+            );
+        }
+        let dimensions = measure_text(&line.speaker, font, layout.speaker_font_size, 1.0);
+        draw_decorated_text(
+            &line.speaker,
+            layout.speaker.x + (layout.speaker.w - dimensions.width) * 0.5,
+            layout.speaker.y + layout.speaker_baseline_offset,
+            font,
+            layout.speaker_font_size,
+            layout.speaker_color,
+            layout.speaker_outline_color,
+            layout.speaker_shadow_color,
+        );
+    }
+    let text_left = layout.body_left;
+    let text_width = layout.body_width;
+    let text_top = layout.body_top;
+    let text_bottom = layout.window.y + layout.window.h - 17.0;
+    let mut font_size = layout.body_font_size;
     let (visual_lines, line_height) = loop {
-        let line_height = f32::from(font_size) * 1.45;
-        let max_lines = ((TEXT_BOTTOM - TEXT_TOP) / line_height).floor().max(1.0) as usize;
-        let lines = wrap_text(&line.text, &line.font_spans, font, font_size, text_width);
+        let line_height = if font_size == layout.body_font_size {
+            layout.body_line_height
+        } else {
+            f32::from(font_size) * layout.body_line_height / f32::from(layout.body_font_size)
+        };
+        let max_lines = ((text_bottom - text_top) / line_height).floor().max(1.0) as usize;
+        let lines = wrap_text(
+            &line.text,
+            &line.font_spans,
+            font,
+            font_size,
+            layout.body_kerning,
+            text_width,
+        );
         if lines.len() <= max_lines || font_size == 16 {
             let mut visible = lines;
             if visible.len() > max_lines {
@@ -260,7 +516,8 @@ pub(super) fn draw_dialogue(
         }
         font_size -= 1;
     };
-    let mut y = TEXT_TOP + f32::from(font_size);
+    let baseline_scale = f32::from(font_size) / f32::from(layout.body_font_size);
+    let mut y = text_top + layout.body_baseline_offset * baseline_scale;
     for visual_line in visual_lines {
         draw_styled_text(
             &visual_line.text,
@@ -270,7 +527,10 @@ pub(super) fn draw_dialogue(
             y,
             font,
             font_size,
-            WHITE,
+            layout.body_kerning,
+            layout.body_color,
+            layout.body_outline_color,
+            layout.body_shadow_color,
         );
         for ruby in line
             .ruby
@@ -287,37 +547,54 @@ pub(super) fn draw_dialogue(
                 ruby.start.saturating_sub(visual_line.start),
                 ruby.end.saturating_sub(visual_line.start),
             );
-            let before_width =
-                measure_styled_text(before, visual_line.start, &line.font_spans, font, font_size);
-            let base_width =
-                measure_styled_text(base, ruby.start, &line.font_spans, font, font_size);
-            let ruby_size = (font_size / 2).max(9);
+            let before_width = measure_styled_text(
+                before,
+                visual_line.start,
+                &line.font_spans,
+                font,
+                font_size,
+                layout.body_kerning,
+            );
+            let base_width = measure_styled_text(
+                base,
+                ruby.start,
+                &line.font_spans,
+                font,
+                font_size,
+                layout.body_kerning,
+            );
+            let ruby_size = if layout.body_ruby_size > 0 {
+                scaled_font_size(layout.body_ruby_size, baseline_scale)
+            } else {
+                (font_size / 2).max(9)
+            };
             let ruby_width = measure_text(&ruby.reading, font, ruby_size, 1.0).width;
-            draw_text_ex(
+            draw_decorated_text(
                 &ruby.reading,
                 text_left + before_width + (base_width - ruby_width) * 0.5,
                 y - f32::from(font_size) * 0.82,
-                TextParams {
-                    font,
-                    font_size: ruby_size,
-                    color: WHITE,
-                    ..Default::default()
-                },
+                font,
+                ruby_size,
+                layout.body_color,
+                layout.body_outline_color,
+                layout.body_shadow_color,
             );
         }
         y += line_height;
     }
-    draw_text_ex(
-        "▼",
-        1180.0,
-        660.0,
-        TextParams {
-            font,
-            font_size: 22,
-            color: SKYBLUE,
-            ..Default::default()
-        },
-    );
+    if !chrome.2 {
+        draw_text_ex(
+            "▼",
+            layout.glyph.x,
+            layout.glyph.y + layout.glyph.h,
+            TextParams {
+                font,
+                font_size: (layout.glyph.h * 0.6).max(1.0) as u16,
+                color: SKYBLUE,
+                ..Default::default()
+            },
+        );
+    }
 }
 
 pub(super) fn draw_hud(
@@ -326,10 +603,11 @@ pub(super) fn draw_hud(
     skip: bool,
     status: &str,
     script: &str,
-    preload_remaining: usize,
-    preload_total: usize,
+    preload_progress: (usize, usize),
+    stage_width: f32,
 ) {
-    draw_rectangle(0.0, 0.0, STAGE_W, 32.0, Color::new(0.0, 0.0, 0.0, 0.58));
+    draw_rectangle(0.0, 0.0, stage_width, 32.0, Color::new(0.0, 0.0, 0.0, 0.58));
+    let (preload_remaining, preload_total) = preload_progress;
     let preload = if preload_remaining == 0 {
         String::new()
     } else {
@@ -360,8 +638,20 @@ pub(super) fn draw_hud(
     );
 }
 
-pub(super) fn draw_settings(font: Option<&Font>, settings: &Settings, ui: SettingsUi) {
-    draw_rectangle(0.0, 0.0, STAGE_W, STAGE_H, Color::new(0.0, 0.0, 0.0, 0.72));
+pub(super) fn draw_settings(
+    font: Option<&Font>,
+    settings: &Settings,
+    ui: SettingsUi,
+    stage_width: f32,
+    stage_height: f32,
+) {
+    draw_rectangle(
+        0.0,
+        0.0,
+        stage_width,
+        stage_height,
+        Color::new(0.0, 0.0, 0.0, 0.72),
+    );
     draw_rectangle(
         245.0,
         58.0,
@@ -521,14 +811,18 @@ fn measure_styled_text(
     spans: &[crate::ast::FontSpan],
     font: Option<&Font>,
     font_size: u16,
+    kerning: f32,
 ) -> f32 {
-    text.chars()
-        .enumerate()
-        .map(|(offset, character)| {
-            let size = scaled_font_size(font_size, font_scale_at(spans, start + offset));
-            measure_text(character.to_string(), font, size, 1.0).width
-        })
-        .sum()
+    let mut characters = text.chars().enumerate().peekable();
+    let mut width = 0.0;
+    while let Some((offset, character)) = characters.next() {
+        let size = scaled_font_size(font_size, font_scale_at(spans, start + offset));
+        width += measure_text(character.to_string(), font, size, 1.0).width;
+        if characters.peek().is_some() {
+            width += kerning;
+        }
+    }
+    width
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -540,7 +834,10 @@ fn draw_styled_text(
     y: f32,
     font: Option<&Font>,
     font_size: u16,
+    kerning: f32,
     color: Color,
+    outline_color: Option<Color>,
+    shadow_color: Option<Color>,
 ) {
     let characters = text.chars().collect::<Vec<_>>();
     let mut offset = 0;
@@ -549,22 +846,58 @@ fn draw_styled_text(
         let run_end = (offset + 1..characters.len())
             .find(|next| font_scale_at(spans, start + *next) != scale)
             .unwrap_or(characters.len());
-        let run = characters[offset..run_end].iter().collect::<String>();
         let size = scaled_font_size(font_size, scale);
+        for character in &characters[offset..run_end] {
+            let text = character.to_string();
+            draw_decorated_text(&text, x, y, font, size, color, outline_color, shadow_color);
+            x += measure_text(&text, font, size, 1.0).width + kerning;
+        }
+        offset = run_end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_decorated_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    font: Option<&Font>,
+    font_size: u16,
+    color: Color,
+    outline_color: Option<Color>,
+    shadow_color: Option<Color>,
+) {
+    let draw = |x, y, color| {
         draw_text_ex(
-            &run,
+            text,
             x,
             y,
             TextParams {
                 font,
-                font_size: size,
+                font_size,
                 color,
                 ..Default::default()
             },
         );
-        x += measure_text(&run, font, size, 1.0).width;
-        offset = run_end;
+    };
+    if let Some(shadow) = shadow_color {
+        draw(x + 2.0, y + 2.0, shadow);
     }
+    if let Some(outline) = outline_color {
+        for (dx, dy) in [
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+        ] {
+            draw(x + dx, y + dy, outline);
+        }
+    }
+    draw(x, y, color);
 }
 
 #[derive(Debug)]
@@ -579,6 +912,7 @@ fn wrap_text(
     spans: &[crate::ast::FontSpan],
     font: Option<&Font>,
     font_size: u16,
+    kerning: f32,
     max_width: f32,
 ) -> Vec<VisualLine> {
     let mut lines = Vec::new();
@@ -601,7 +935,8 @@ fn wrap_text(
         let mut candidate = line.clone();
         candidate.push(character);
         if !line.is_empty()
-            && measure_styled_text(&candidate, line_start, spans, font, font_size) > max_width
+            && measure_styled_text(&candidate, line_start, spans, font, font_size, kerning)
+                > max_width
         {
             lines.push(VisualLine {
                 text: std::mem::take(&mut line),

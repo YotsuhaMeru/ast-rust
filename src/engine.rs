@@ -1,4 +1,5 @@
 mod audio;
+mod external_map;
 mod graphics;
 mod media;
 mod persistence;
@@ -15,23 +16,26 @@ mod tests;
 pub use self::script::discover_scripts;
 use self::{
     audio::{ogg_duration, prepare_sound_for_quad_snd},
+    external_map::ExternalMapLayout,
     graphics::{
-        Viewport, draw_debug_info, draw_dialogue, draw_end, draw_hud, draw_settings,
-        draw_text_center, image_animation_descriptor, image_candidates, mouse_stage_position,
-        parse_image_animation, parse_image_composite, png_position, stage_camera, viewport,
+        DialogueLayout, DialogueSprite, Viewport, draw_debug_info, draw_dialogue, draw_end,
+        draw_hud, draw_settings, draw_text_center, image_animation_descriptor, image_candidates,
+        mouse_stage_position, parse_image_animation, parse_image_composite, png_position,
+        stage_camera, viewport,
     },
     media::{
-        MOVIE_FRAME_BYTES, movie_finished, resolve_movie_path_with_extension, spawn_movie_audio,
-        spawn_movie_decoder, staff_image_parts, staff_roll_duration, staff_roll_spec,
+        StaffImagePart, movie_finished, resolve_movie_path_with_extension, spawn_movie_audio,
+        spawn_movie_decoder, staff_image_base, staff_image_composite, staff_roll_bgm,
+        staff_roll_duration, staff_roll_spec,
     },
     scene::{
         activate_image_tweens, animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_composite,
-        background_layer_from_command_with_skip, base_background_layer_from_command,
-        draw_color_tone, evaluate_flag_condition, evaluate_flag_expression, flash_color,
-        framed_foreground_offset, image_layer_transform_at, layer_animation_offset,
-        message_portrait_file, message_portrait_path, parse_hex_color, quake_offset,
-        unsupported_warning, warning_is_new,
+        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_animation,
+        attach_image_composite, background_layer_from_command_with_skip,
+        base_background_layer_from_command, draw_color_tone, evaluate_flag_condition,
+        evaluate_flag_expression, flash_color, framed_foreground_offset, image_layer_transform_at,
+        layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
+        quake_offset, unsupported_warning, warning_is_new,
     },
     script::{load_script, normalize_script_name, settings_path},
     settings::Settings,
@@ -57,11 +61,14 @@ use std::{
     thread,
 };
 
-const STAGE_W: f32 = 1280.0;
-const STAGE_H: f32 = 720.0;
-const DEFAULT_TRANSITION_MILLISECONDS: f64 = 500.0;
-const DEFAULT_TRANSITION_VAGUE: f32 = 40.0;
 const MAX_PRELOAD_WORKERS: usize = 4;
+
+fn configured_stage_size(width: i64, height: i64) -> Vec2 {
+    vec2(
+        width.clamp(1, i64::from(u16::MAX)) as f32,
+        height.clamp(1, i64::from(u16::MAX)) as f32,
+    )
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SaveData {
@@ -164,6 +171,10 @@ struct ImageComposite {
 
 #[derive(Debug, Clone, PartialEq)]
 struct ImageAnimation {
+    base_x: f32,
+    base_y: f32,
+    anchor_x: f32,
+    anchor_y: f32,
     frames: Vec<String>,
     frame_seconds: f64,
 }
@@ -191,6 +202,12 @@ struct FramedForeground {
     started: f64,
     duration: f64,
     entry_x: f32,
+    #[serde(default)]
+    entry_y: f32,
+    #[serde(default)]
+    center_x: f32,
+    #[serde(default)]
+    center_y: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -286,11 +303,12 @@ struct ExternalMapMarker {
     location: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct ExternalMapState {
     background: String,
     sprites: String,
     markers: Vec<ExternalMapMarker>,
+    layout: ExternalMapLayout,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -353,13 +371,21 @@ fn auto_choice_number(auto: Option<i64>, finish01: u8) -> Option<usize> {
     (auto == Some(1) && finish01 < 2).then_some(usize::from(finish01) + 1)
 }
 
+#[cfg(test)]
 fn move_external_map_focus(
     current: Option<usize>,
     markers: &[ExternalMapMarker],
     direction: i32,
 ) -> Option<usize> {
-    const UP: [usize; 8] = [3, 4, 6, 1, 5, 8, 5, 7];
-    const DOWN: [usize; 8] = [4, 2, 1, 2, 7, 3, 8, 6];
+    move_external_map_focus_with_layout(current, markers, direction, &ExternalMapLayout::default())
+}
+
+fn move_external_map_focus_with_layout(
+    current: Option<usize>,
+    markers: &[ExternalMapMarker],
+    direction: i32,
+    layout: &ExternalMapLayout,
+) -> Option<usize> {
     if markers.is_empty() {
         return None;
     }
@@ -370,10 +396,14 @@ fn move_external_map_focus(
                 .find(|marker| marker.choice_index == choice_index)
         })
         .unwrap_or(&markers[0]);
-    let links = if direction < 0 { UP } else { DOWN };
     let mut location = current_marker.location;
-    for _ in 0..links.len() {
-        location = links[location - 1];
+    for _ in 0..layout.buttons.len() {
+        let button = layout.buttons.get(location - 1)?;
+        location = if direction < 0 {
+            button.up
+        } else {
+            button.down
+        };
         if let Some(marker) = markers.iter().find(|marker| marker.location == location) {
             return Some(marker.choice_index);
         }
@@ -381,9 +411,17 @@ fn move_external_map_focus(
     Some(current_marker.choice_index)
 }
 
-const RASPBERRY_MAP_LOCATIONS: [[usize; 3]; 4] = [[1, 1, 5], [2, 6, 2], [4, 7, 3], [8, 8, 8]];
-
+#[cfg(test)]
 fn external_map_content(flags: &HashMap<String, f64>) -> (Vec<Choice>, Vec<ExternalMapMarker>) {
+    external_map_content_with_layout(flags, &ExternalMapLayout::default())
+}
+
+fn external_map_content_with_layout(
+    flags: &HashMap<String, f64>,
+    layout: &ExternalMapLayout,
+) -> (Vec<Choice>, Vec<ExternalMapMarker>) {
+    let trial = flags.get("s.trial").copied().unwrap_or_default() != 0.0;
+    let locations = layout.route_locations(trial);
     let mut choices = Vec::new();
     let mut markers = Vec::new();
     for (route_index, route) in RASPBERRY_MAP_ROUTES.iter().enumerate() {
@@ -408,7 +446,7 @@ fn external_map_content(flags: &HashMap<String, f64>) -> (Vec<Choice>, Vec<Exter
         markers.push(ExternalMapMarker {
             choice_index,
             route_index,
-            location: RASPBERRY_MAP_LOCATIONS[route_index][stage.min(2)],
+            location: locations[route_index][stage.min(2)],
         });
     }
     (choices, markers)
@@ -748,6 +786,18 @@ pub struct Engine {
 }
 
 impl Engine {
+    fn stage_size(&self) -> Vec2 {
+        configured_stage_size(
+            self.assets.config().logical_width,
+            self.assets.config().logical_height,
+        )
+    }
+
+    fn movie_dimensions(&self) -> (u32, u32) {
+        let stage = self.stage_size();
+        (stage.x as u32, stage.y as u32)
+    }
+
     pub fn load(assets: AssetSource, script_name: &str) -> Result<Self> {
         let script_name = normalize_script_name(&assets, script_name);
         let script = load_script(&assets, &script_name)?;

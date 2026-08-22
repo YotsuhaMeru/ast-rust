@@ -2,13 +2,16 @@ use super::{
     AudioGainTween, BgmPlayback, Choice, ChoiceDestination, ChoiceResolution, EffectPlayback,
     ExternalMapMarker, FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation, SaveData,
     SceneSnapshot, TransitionInput, auto_choice_number, choice_by_number, choice_option_caption,
-    external_map_content,
+    configured_stage_size, external_map_content,
     graphics::{
-        image_animation_descriptor, image_base_path, image_candidates, parse_image_animation,
-        parse_image_composite, png_position,
+        DialogueLayout, image_animation_descriptor, image_base_path, image_candidates,
+        parse_image_animation, parse_image_composite, png_position,
     },
     loop_voice_effective_gain,
-    media::{resolve_movie_path, resolve_movie_path_with_extension, staff_roll_duration},
+    media::{
+        resolve_movie_path, resolve_movie_path_with_extension, staff_image_base,
+        staff_image_composite, staff_roll_duration,
+    },
     move_choice_focus, move_external_map_focus,
     preload::script_preload_assets,
     render::{TRANSITION_MASK_FRAGMENT, TRANSITION_MASK_VERTEX, external_map_button_source_y},
@@ -24,9 +27,9 @@ use super::{
     },
     scene::{
         animation_frame_at, apply_background_layer_to, apply_foreground_to,
-        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_composite,
-        background_layer_from_command, base_background_layer_from_command, evaluate_flag_condition,
-        evaluate_flag_expression, foreground_changes_composition, frame_center_x,
+        apply_framed_foreground_to, attach_foreground_to_frame, attach_image_animation,
+        attach_image_composite, background_layer_from_command, base_background_layer_from_command,
+        evaluate_flag_condition, evaluate_flag_expression, foreground_changes_composition,
         framed_foreground_from_command, framed_foreground_offset, image_layer_transform_at,
         layer_animation_offset, message_portrait_file, message_portrait_path, parse_hex_color,
         unsupported_warning, warning_is_new,
@@ -38,6 +41,7 @@ use crate::{
     config::GameConfig,
     parser::{Table, Value, parse_document},
 };
+use macroquad::prelude::vec2;
 use std::collections::{HashMap, HashSet};
 
 #[test]
@@ -94,6 +98,176 @@ fn resolves_image_names_with_extensions_and_embedded_paths() {
             "image/ev/ev_com_01/event.png"
         ]
     );
+}
+
+#[test]
+fn raspberry_dialogue_layout_uses_flat_font_and_message_window_tables() {
+    let source = r#"init={game_title="ラズベリーキューブ",system={ui_path="pc/",fg_ext=".png"},lang={ja="uija/"}} csv={
+        mw={face={x=0,y=420},bg01={file="mw/mw",x=0,y=515,w=1280,h=205,clip="0,0,1280,205"},name={file="mw/mw",x=264,y=477,w=208,h=52,clip="1056,244,208,52"},glyph01={file="mw/glyph",x=1181,y=633,w=44,h=50,loop=6,time=100}},
+        font={name01={left="264",top="470",size="36",width="210",spacetop="10",style="outline",color="0xCF6086",outlinecolor="0xffffff"},adv01={left="360",top="552",size="46",width="760",rubysize="15",spacetop="0",spacemiddle="-14",spacebottom="-8",kerning="-3",style="outline",color="0xffffff",outlinecolor="0x74243f"}}
+    }"#;
+    let config = GameConfig::from_table_source(source, "Raspberry table").unwrap();
+
+    let layout = DialogueLayout::from_config(&config);
+
+    assert_eq!(
+        layout.window,
+        macroquad::prelude::Rect::new(0.0, 515.0, 1280.0, 205.0)
+    );
+    let window = layout.window_sprite.as_ref().unwrap();
+    assert_eq!(window.key, "pc/uija/mw/mw.png");
+    assert_eq!(window.destination, layout.window);
+    assert_eq!(
+        window.source,
+        macroquad::prelude::Rect::new(0.0, 0.0, 1280.0, 205.0)
+    );
+    assert_eq!(
+        (layout.body_left, layout.body_top, layout.body_width),
+        (360.0, 552.0, 760.0)
+    );
+    assert_eq!(
+        (
+            layout.body_font_size,
+            layout.body_ruby_size,
+            layout.body_baseline_offset,
+            layout.body_line_height,
+            layout.body_kerning,
+        ),
+        (32, 15, 47.0, 39.0, -3.0)
+    );
+    assert_eq!(
+        layout.speaker,
+        macroquad::prelude::Rect::new(264.0, 470.0, 210.0, 52.0)
+    );
+    assert_eq!(layout.speaker_font_size, 36);
+    assert_eq!(layout.speaker_baseline_offset, 46.0);
+    assert_eq!(layout.speaker_color, parse_hex_color("CF6086"));
+    assert_eq!(
+        layout.speaker_outline_color,
+        Some(macroquad::prelude::WHITE)
+    );
+    assert_eq!(layout.speaker_shadow_color, None);
+    assert_eq!(layout.body_color, macroquad::prelude::WHITE);
+    assert_eq!(layout.body_outline_color, Some(parse_hex_color("74243f")));
+    assert_eq!(layout.body_shadow_color, None);
+    let speaker = layout.speaker_sprite.as_ref().unwrap();
+    assert_eq!(speaker.key, "pc/uija/mw/mw.png");
+    assert_eq!(
+        speaker.source,
+        macroquad::prelude::Rect::new(1056.0, 244.0, 208.0, 52.0)
+    );
+    assert_eq!(
+        layout.glyph,
+        macroquad::prelude::Rect::new(1181.0, 633.0, 44.0, 50.0)
+    );
+    let glyph = layout.glyph_sprite.as_ref().unwrap();
+    assert_eq!(glyph.key, "pc/uija/mw/glyph.png");
+    assert_eq!(
+        glyph.source,
+        macroquad::prelude::Rect::new(0.0, 0.0, 44.0, 50.0)
+    );
+    assert_eq!((glyph.frames, glyph.frame_milliseconds), (7, 100.0));
+    assert_eq!(layout.portrait_offset, vec2(0.0, 420.0));
+}
+
+#[test]
+fn real_raspberry_dialogue_layout_parses_string_encoded_font_metrics() {
+    let root = std::path::Path::new("dev/unpacked_assets_raspberry");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let layout = DialogueLayout::from_config(assets.config());
+
+    assert_eq!(
+        (
+            layout.body_font_size,
+            layout.body_ruby_size,
+            layout.body_baseline_offset,
+            layout.body_line_height,
+            layout.body_kerning,
+        ),
+        (32, 15, 47.0, 39.0, -3.0)
+    );
+    assert_eq!(layout.body_outline_color, Some(parse_hex_color("74243f")));
+    assert_eq!(layout.speaker_baseline_offset, 46.0);
+    assert_eq!(layout.speaker_color, parse_hex_color("CF6086"));
+    assert_eq!(
+        layout.speaker_outline_color,
+        Some(macroquad::prelude::WHITE)
+    );
+}
+
+#[test]
+fn hamidashi_dialogue_layout_uses_localized_body_font_and_mw_fallbacks() {
+    let source = r#"init={} csv={mw={
+        face={x=0,y=420},bg01={x=0,y=545,w=1280,h=176},name={x=326,y=507},glyph01={x=1085,y=657,w=24,h=24}
+    }}"#;
+    let mut config = GameConfig::from_table_source(source, "Hamidashi table").unwrap();
+    config
+        .apply_language_table_source(
+            r#"lang={font={adv01={ja={left=360,top=550,size=40,width=740,rubysize=14,spacetop=0,spacemiddle=-12,spacebottom=-6,kerning=-2,style="outline,shadow",color="0xffffff",outlinecolor="0x251008",shadowcolor="0x251008"}},fgname={ja={left=340,top=507,size=50,width=400,spacetop=-11,style="outline,shadow",color="0xF6E4B8",outlinecolor="0x2A140B",shadowcolor="0x2A140B"}}}}"#,
+            "Hamidashi Japanese table",
+            "ja",
+        )
+        .unwrap();
+
+    let layout = DialogueLayout::from_config(&config);
+
+    assert_eq!(
+        layout.window,
+        macroquad::prelude::Rect::new(0.0, 545.0, 1280.0, 176.0)
+    );
+    assert_eq!(
+        (layout.body_left, layout.body_top, layout.body_width),
+        (360.0, 550.0, 740.0)
+    );
+    assert_eq!(
+        (
+            layout.body_font_size,
+            layout.body_ruby_size,
+            layout.body_baseline_offset,
+            layout.body_line_height,
+            layout.body_kerning,
+        ),
+        (28, 14, 42.0, 36.0, -2.0)
+    );
+    assert_eq!(layout.body_color, macroquad::prelude::WHITE);
+    assert_eq!(layout.body_outline_color, Some(parse_hex_color("251008")));
+    assert_eq!(layout.body_shadow_color, Some(parse_hex_color("251008")));
+    assert_eq!(
+        layout.speaker,
+        macroquad::prelude::Rect::new(340.0, 507.0, 400.0, 48.0)
+    );
+    assert_eq!(layout.speaker_font_size, 39);
+    assert_eq!(layout.speaker_baseline_offset, 39.0);
+    assert_eq!(layout.speaker_color, parse_hex_color("F6E4B8"));
+    assert_eq!(
+        layout.speaker_outline_color,
+        Some(parse_hex_color("2A140B"))
+    );
+    assert_eq!(layout.speaker_shadow_color, Some(parse_hex_color("2A140B")));
+    assert_eq!(
+        layout.glyph,
+        macroquad::prelude::Rect::new(1085.0, 657.0, 24.0, 24.0)
+    );
+    assert_eq!(layout.portrait_offset, vec2(0.0, 420.0));
+}
+
+#[test]
+fn dialogue_layout_keeps_legacy_values_when_metadata_is_absent() {
+    let layout = DialogueLayout::from_config(&GameConfig::default());
+
+    assert_eq!(
+        layout.window,
+        macroquad::prelude::Rect::new(45.0, 515.0, 1190.0, 170.0)
+    );
+    assert_eq!(
+        (layout.body_left, layout.body_top, layout.body_width),
+        (82.0, 548.0, 1090.0)
+    );
+    assert_eq!(layout.body_font_size, 28);
+    assert_eq!(layout.portrait_offset, vec2(0.0, 420.0));
 }
 
 #[test]
@@ -283,16 +457,22 @@ fn synchronous_backgrounds_serialize_the_kano_end_black_and_ev_transitions() {
 
     assert!(background_command_is_synchronous(&black));
     assert!(background_command_is_synchronous(&ev));
-    assert_eq!(background_transition_duration(&black, false), 1.0);
+    assert_eq!(background_transition_duration(&black, false, 400.0), 1.0);
     assert_eq!(background_transition_post_wait(&black, false), 0.25);
-    assert_eq!(background_transition_duration(&ev, false), 0.5);
+    assert_eq!(background_transition_duration(&ev, false, 500.0), 0.5);
     assert_eq!(background_transition_post_wait(&ev, false), 0.0);
 
     let no_transition = background_command(r#"{{"bg",file="black",notrans=1,time=1000,wait=250}}"#);
     let sub_frame = background_command(r#"{{"bg",file="black",time=1}}"#);
-    assert_eq!(background_transition_duration(&no_transition, false), 0.0);
-    assert_eq!(background_transition_duration(&sub_frame, false), 0.0);
-    assert_eq!(background_transition_duration(&black, true), 0.0);
+    assert_eq!(
+        background_transition_duration(&no_transition, false, 400.0),
+        0.0
+    );
+    assert_eq!(
+        background_transition_duration(&sub_frame, false, 400.0),
+        0.0
+    );
+    assert_eq!(background_transition_duration(&black, true, 400.0), 0.0);
     assert_eq!(background_transition_post_wait(&black, true), 0.0);
 }
 
@@ -373,14 +553,48 @@ fn consecutive_dialogue_boundaries_present_each_buffered_ev_difference() {
 }
 
 #[test]
+fn configured_stage_dimensions_support_raspberry_and_hamidashi_safely() {
+    assert_eq!(configured_stage_size(1280, 720), vec2(1280.0, 720.0));
+    // Hamidashi's 1920×1080 Windows output declares game_scale={1280,720};
+    // stage projection receives that logical pair rather than the output pair.
+    assert_eq!(configured_stage_size(1280, 720), vec2(1280.0, 720.0));
+    assert_eq!(configured_stage_size(0, -1), vec2(1.0, 1.0));
+    assert_eq!(
+        configured_stage_size(i64::MAX, i64::MAX),
+        vec2(f32::from(u16::MAX), f32::from(u16::MAX))
+    );
+}
+
+#[test]
 fn transition_milliseconds_convert_and_progress_exactly() {
-    assert_eq!(transition_duration(Some(0.0)), 0.0);
-    assert_eq!(transition_duration(Some(500.0)), 0.5);
-    assert_eq!(transition_duration(Some(1000.0)), 1.0);
+    assert_eq!(transition_duration(Some(0.0), 400.0), 0.0);
+    assert_eq!(transition_duration(Some(500.0), 400.0), 0.5);
+    assert_eq!(transition_duration(Some(1000.0), 400.0), 1.0);
+    assert_eq!(transition_duration(None, 400.0), 0.4);
+    assert_eq!(transition_duration(None, 500.0), 0.5);
     assert_eq!(milliseconds_to_seconds(250.0), 0.25);
     assert_eq!(transition_progress(10.0, 0.0, 10.0), 1.0);
     assert_eq!(transition_progress(10.0, 0.5, 10.25), 0.5);
     assert_eq!(transition_progress(10.0, 1.0, 11.0), 1.0);
+}
+
+#[test]
+fn background_transition_uses_configured_default_but_preserves_command_override() {
+    let defaulted = background_command(r#"{{"bg",file="black"}}"#);
+    let explicit = background_command(r#"{{"bg",file="black",time=750}}"#);
+
+    assert_eq!(
+        background_transition_duration(&defaulted, false, 1_000.0),
+        1.0
+    );
+    assert_eq!(
+        background_transition_duration(&defaulted, false, 400.0),
+        0.4
+    );
+    assert_eq!(
+        background_transition_duration(&explicit, false, 1_000.0),
+        0.75
+    );
 }
 
 #[test]
@@ -731,15 +945,17 @@ fn parses_and_cycles_artemis_full_image_animation() {
         {"line23"},
     }"#;
     let animation = parse_image_animation(source).unwrap();
+    assert_eq!((animation.base_x, animation.base_y), (0.0, 0.0));
+    assert_eq!((animation.anchor_x, animation.anchor_y), (640.0, 360.0));
     assert_eq!(animation.frames, ["line21", "line22", "line23"]);
     assert!((animation.frame_seconds - 0.1).abs() < f64::EPSILON);
 
-    let mut layer = background_layer_from_command(&background_command(
-        r#"{{"bg",file="line2",id=8,lv=8,path=":ani/"}}"#,
-    ))
-    .unwrap();
-    layer.animation_frames = animation.frames;
-    layer.animation_frame_seconds = animation.frame_seconds;
+    let command =
+        background_command(r#"{{"bg",bx=640,by=360,file="line2",id=8,lv=8,path=":ani/"}}"#);
+    let mut layer = background_layer_from_command(&command).unwrap();
+    attach_image_animation(&mut layer, &command, animation);
+    assert_eq!((layer.base_x, layer.base_y), (0.0, 0.0));
+    assert_eq!((layer.anchor_x, layer.anchor_y), (640.0, 360.0));
     layer.animation_started = 10.0;
     assert_eq!(animation_frame_at(&layer, 10.00), "line21");
     assert_eq!(animation_frame_at(&layer, 10.11), "line22");
@@ -869,6 +1085,9 @@ fn framed_foreground_face_replacement_is_not_a_composition_change() {
         started: 0.0,
         duration: 0.25,
         entry_x: 0.0,
+        entry_y: 0.0,
+        center_x: 960.0,
+        center_y: 360.0,
     });
 
     assert!(!foreground_changes_scene_composition(&scene, &replacement));
@@ -876,21 +1095,28 @@ fn framed_foreground_face_replacement_is_not_a_composition_change() {
 
 #[test]
 fn framed_foreground_matches_native_frame_mapping_and_lifecycle() {
+    let config = GameConfig::from_table_source(
+        r#"init={fg_fade=250,system={game_width=1280,game_height=720}}
+        csv={fgframe={frame_ctr={lv=10,id=2,fx=960,fy=360},["出左"]={x=80}}}"#,
+        "frame table",
+    )
+    .unwrap();
     let open = framed_foreground_command(
         r#"{{"fgf",frame="frame_ctr",ch="妃愛",disp="出左",bgpx=":bg/",bg="bg005_c",mode=3}}"#,
     );
     let mut frames = Vec::<FramedForeground>::new();
     let mut foregrounds = Vec::new();
     assert!(apply_framed_foreground_to(
+        &config,
         &mut frames,
         &mut foregrounds,
         &open,
         10.0
     ));
-    assert_eq!(frame_center_x("frame_ctr"), Some(960.0));
+    assert_eq!((frames[0].center_x, frames[0].center_y), (960.0, 360.0));
     assert_eq!(frames[0].background_file, "bg005_c");
-    assert_eq!(framed_foreground_offset(&frames[0], 10.0), 80.0);
-    assert_eq!(framed_foreground_offset(&frames[0], 10.25), 0.0);
+    assert_eq!(framed_foreground_offset(&frames[0], 10.0), vec2(80.0, 0.0));
+    assert_eq!(framed_foreground_offset(&frames[0], 10.25), vec2(0.0, 0.0));
 
     apply_foreground_to(
         &mut foregrounds,
@@ -902,13 +1128,15 @@ fn framed_foreground_matches_native_frame_mapping_and_lifecycle() {
     assert!(attach_foreground_to_frame(
         &mut frames,
         &mut foregrounds,
-        "妃愛"
+        "妃愛",
+        640.0
     ));
     assert!(foregrounds.is_empty());
     assert_eq!(frames[0].foreground.as_ref().unwrap().x, 320.0);
 
     let close = framed_foreground_command(r#"{{"fgf",frame="frame_ctr",disp="消右",mode=-1}}"#);
     assert!(apply_framed_foreground_to(
+        &config,
         &mut frames,
         &mut foregrounds,
         &close,
@@ -918,17 +1146,25 @@ fn framed_foreground_matches_native_frame_mapping_and_lifecycle() {
 }
 
 #[test]
-fn framed_foreground_uses_native_defaults_and_rejects_unknown_frames() {
+fn framed_foreground_uses_table_defaults_and_rejects_unknown_frames() {
+    let config = GameConfig::from_table_source(
+        r#"init={fg_fade=400,system={game_width=1920,game_height=1080}}
+        csv={fgframe={frame_rtss={lv=10,id=2,fx=1120,fy=360},["出上"]={y=80}}}"#,
+        "Hamidashi frame table",
+    )
+    .unwrap();
     let command = framed_foreground_command(
-        r#"{{"fgf",frame="frame_rts",ch="詩乃",disp="出",bg="black",mode=3}}"#,
+        r#"{{"fgf",frame="frame_rtss",ch="詩乃",disp="出上",bg="black",mode=3}}"#,
     );
-    let frame = framed_foreground_from_command(&command, 3.0).unwrap();
-    assert_eq!(frame_center_x("frame_rts"), Some(1100.0));
+    let frame = framed_foreground_from_command(&config, &command, 3.0).unwrap();
+    assert_eq!((frame.center_x, frame.center_y), (1120.0, 360.0));
     assert_eq!(frame.background_path, ":bg/");
-    assert_eq!(frame.duration, 0.25);
-    assert_eq!(frame.entry_x, 0.0);
+    assert_eq!(frame.duration, 0.4);
+    assert_eq!((frame.entry_x, frame.entry_y), (0.0, 80.0));
+    assert_eq!(framed_foreground_offset(&frame, 3.0), vec2(0.0, 80.0));
     assert!(
         framed_foreground_from_command(
+            &config,
             &framed_foreground_command(r#"{{"fgf",frame="unknown",mode=3}}"#),
             0.0
         )
@@ -1494,6 +1730,49 @@ fn resolves_raspberry_movie_from_table_layout() {
         ogv_movie_path
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn resolves_real_staff_composites_for_raspberry_and_hamidashi() {
+    let raspberry_root = std::path::Path::new("dev/unpacked_assets_raspberry");
+    let hamidashi_root = std::path::Path::new("dev/unpacked_assets_hamidashi");
+    if !raspberry_root.is_dir() || !hamidashi_root.is_dir() {
+        return;
+    }
+
+    let raspberry = AssetSource::open(raspberry_root).unwrap();
+    let raspberry_base = staff_image_base(raspberry.config(), "ja");
+    assert_eq!(raspberry_base, "image/hd/staff");
+    let raspberry_z01 = staff_image_composite(&raspberry, &raspberry_base, "z01_tx").unwrap();
+    let raspberry_z03 = staff_image_composite(&raspberry, &raspberry_base, "z03_tx").unwrap();
+    assert_eq!(
+        (raspberry_z01.height, raspberry_z01.parts.len()),
+        (13020.0, 7)
+    );
+    assert_eq!(
+        (raspberry_z03.height, raspberry_z03.parts.len()),
+        (12900.0, 7)
+    );
+    assert_eq!(raspberry_z01.parts[1].y, 2048.0);
+
+    let hamidashi = AssetSource::open(hamidashi_root).unwrap();
+    let hamidashi_base = staff_image_base(hamidashi.config(), "ja");
+    assert_eq!(hamidashi_base, "image/staff/ja");
+    let hamidashi_background =
+        staff_image_composite(&hamidashi, &hamidashi_base, "hiy_bg").unwrap();
+    let hamidashi_text = staff_image_composite(&hamidashi, &hamidashi_base, "hiy_tx").unwrap();
+    assert_eq!(
+        (
+            hamidashi_background.height,
+            hamidashi_background.parts.len()
+        ),
+        (6774.0, 2)
+    );
+    assert_eq!(
+        (hamidashi_text.height, hamidashi_text.parts.len()),
+        (12548.0, 4)
+    );
+    assert_eq!(hamidashi_text.parts[1].y, 4096.0);
 }
 
 #[test]

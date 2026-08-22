@@ -2,6 +2,27 @@ use crate::parser::{Value, parse_document, parse_named_table};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TableRecord {
+    pub values: BTreeMap<String, i64>,
+    pub strings: BTreeMap<String, String>,
+    pub array: Vec<String>,
+}
+
+#[allow(dead_code)] // Accessed by the table-driven runtime integrations in Subtasks 3 and 4.
+impl TableRecord {
+    pub fn integer(&self, key: &str) -> Option<i64> {
+        self.values
+            .get(key)
+            .copied()
+            .or_else(|| self.strings.get(key)?.parse().ok())
+    }
+
+    pub fn string(&self, key: &str) -> Option<&str> {
+        self.strings.get(key).map(String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameConfig {
     pub game_title: String,
@@ -18,11 +39,39 @@ pub struct GameConfig {
     pub movie_extension: String,
     pub sound_extension: String,
     pub font_path: String,
+    /// Physical/platform output width reported by Artemis `system.game_width`.
+    pub stage_width: i64,
+    /// Physical/platform output height reported by Artemis `system.game_height`.
+    pub stage_height: i64,
+    /// Logical scenario/UI coordinate width reported by Artemis `game_scale[1]`.
+    pub logical_width: i64,
+    /// Logical scenario/UI coordinate height reported by Artemis `game_scale[2]`.
+    pub logical_height: i64,
+    pub background_fade_milliseconds: i64,
+    pub foreground_fade_milliseconds: i64,
+    pub foreground_transition_milliseconds: i64,
+    pub transition_vague: i64,
+    pub message_hide_milliseconds: i64,
+    pub message_milliseconds: i64,
+    pub message_name_mode: String,
+    pub selection_milliseconds: i64,
+    pub selection_delay_milliseconds: i64,
+    pub ui_fade_milliseconds: i64,
+    pub bgm_fade_milliseconds: i64,
+    pub voice_fade_in_milliseconds: i64,
+    pub voice_fade_out_milliseconds: i64,
+    pub voice_fade_milliseconds: i64,
     image_aliases: BTreeMap<String, String>,
     sound_aliases: BTreeMap<String, String>,
     language_directories: BTreeMap<String, String>,
     system_voice_groups: BTreeMap<String, Vec<String>>,
     foreground_positions: BTreeMap<String, BTreeMap<String, (i32, i32)>>,
+    staff_directories: BTreeMap<String, String>,
+    staff_bgm: Vec<String>,
+    fonts: BTreeMap<String, TableRecord>,
+    ui_map: BTreeMap<String, TableRecord>,
+    message_window: BTreeMap<String, TableRecord>,
+    foreground_frames: BTreeMap<String, TableRecord>,
 }
 
 impl Default for GameConfig {
@@ -42,11 +91,35 @@ impl Default for GameConfig {
             movie_extension: ".dat".to_owned(),
             sound_extension: ".ogg".to_owned(),
             font_path: "font/sourcehansans-medium.otf".to_owned(),
+            stage_width: 1280,
+            stage_height: 720,
+            logical_width: 1280,
+            logical_height: 720,
+            background_fade_milliseconds: 1_000,
+            foreground_fade_milliseconds: 250,
+            foreground_transition_milliseconds: 500,
+            transition_vague: 40,
+            message_hide_milliseconds: 100,
+            message_milliseconds: 250,
+            message_name_mode: String::new(),
+            selection_milliseconds: 200,
+            selection_delay_milliseconds: 50,
+            ui_fade_milliseconds: 250,
+            bgm_fade_milliseconds: 1_500,
+            voice_fade_in_milliseconds: 250,
+            voice_fade_out_milliseconds: 100,
+            voice_fade_milliseconds: 150,
             image_aliases: default_image_aliases(),
             sound_aliases: default_sound_aliases(),
             language_directories: BTreeMap::new(),
             system_voice_groups: BTreeMap::new(),
             foreground_positions: BTreeMap::new(),
+            staff_directories: BTreeMap::new(),
+            staff_bgm: Vec::new(),
+            fonts: BTreeMap::new(),
+            ui_map: BTreeMap::new(),
+            message_window: BTreeMap::new(),
+            foreground_frames: BTreeMap::new(),
         }
     }
 }
@@ -62,6 +135,57 @@ impl GameConfig {
         assign(&mut config.start_script, root.string("start_script01"));
         assign(&mut config.brand_script, root.string("brand_script"));
         assign(&mut config.font_path, root.string("font01"));
+        if let Some(scale) = root.table("game_scale") {
+            assign_integer(
+                &mut config.logical_width,
+                scale.array.first().and_then(value_integer),
+            );
+            assign_integer(
+                &mut config.logical_height,
+                scale.array.get(1).and_then(value_integer),
+            );
+        }
+        assign_integer(
+            &mut config.background_fade_milliseconds,
+            root.integer("bg_fade"),
+        );
+        assign_integer(
+            &mut config.foreground_fade_milliseconds,
+            root.integer("fg_fade"),
+        );
+        assign_integer(
+            &mut config.foreground_transition_milliseconds,
+            root.integer("fg_trans"),
+        );
+        assign_integer(&mut config.transition_vague, root.integer("vague"));
+        assign_integer(
+            &mut config.message_hide_milliseconds,
+            root.integer("mw_hidetime"),
+        );
+        assign_integer(&mut config.message_milliseconds, root.integer("mw_time"));
+        assign(&mut config.message_name_mode, root.string("mw_namemode"));
+        assign_integer(
+            &mut config.selection_milliseconds,
+            root.integer("select_time"),
+        );
+        assign_integer(
+            &mut config.selection_delay_milliseconds,
+            root.integer("select_delay"),
+        );
+        assign_integer(&mut config.ui_fade_milliseconds, root.integer("ui_fade"));
+        assign_integer(&mut config.bgm_fade_milliseconds, root.integer("bgm_fade"));
+        assign_integer(
+            &mut config.voice_fade_in_milliseconds,
+            root.integer("voice_fadein"),
+        );
+        assign_integer(
+            &mut config.voice_fade_out_milliseconds,
+            root.integer("voice_fadeout"),
+        );
+        assign_integer(
+            &mut config.voice_fade_milliseconds,
+            root.integer("voice_fade"),
+        );
 
         if let Some(system) = root.table("system") {
             assign(&mut config.ui_path, system.string("ui_path"));
@@ -72,6 +196,8 @@ impl GameConfig {
             assign(&mut config.rule_extension, system.string("rule_ext"));
             assign(&mut config.movie_extension, system.string("movie_ext"));
             assign(&mut config.sound_extension, system.string("sound_ext"));
+            assign_integer(&mut config.stage_width, system.integer("game_width"));
+            assign_integer(&mut config.stage_height, system.integer("game_height"));
         }
 
         if let Some(mpath) = root.table("mpath") {
@@ -85,7 +211,19 @@ impl GameConfig {
         if let Some(language) = root.table("lang") {
             config.language_directories = string_fields(language);
         }
+        if let Some(staff) = root.table("staff") {
+            config.staff_directories = string_fields(staff);
+        }
+        if let Some(staff_bgm) = root.table("staff_bgm") {
+            config.staff_bgm = string_array(staff_bgm);
+        }
         let csv = parse_named_table(source, "csv")?;
+        if let Some(csv) = csv.as_ref() {
+            config.fonts = record_fields(csv.table("font"));
+            config.ui_map = record_fields(csv.table("ui_map"));
+            config.message_window = record_fields(csv.table("mw"));
+            config.foreground_frames = record_fields(csv.table("fgframe"));
+        }
         if let Some(system_voices) = csv
             .as_ref()
             .and_then(|csv| csv.table("sysse"))
@@ -125,6 +263,34 @@ impl GameConfig {
         Ok(config)
     }
 
+    /// Applies the separately included Artemis language table.
+    ///
+    /// Hamidashi stores text-font records below `lang.font`, while Raspberry
+    /// keeps them in the base table's `csv.font`. Artemis resolves a localized
+    /// child such as `adv01.ja` as a complete replacement for its parent
+    /// record; direct records remain valid for language-independent fonts.
+    pub fn apply_language_table_source(
+        &mut self,
+        source: &str,
+        name: &str,
+        language: &str,
+    ) -> Result<()> {
+        let lang = parse_named_table(source, "lang")?
+            .with_context(|| format!("{name} does not define a lang table"))?;
+        let Some(fonts) = lang.table("font") else {
+            return Ok(());
+        };
+
+        for (font_name, value) in &fonts.fields {
+            let Value::Table(record) = value else {
+                continue;
+            };
+            let resolved = record.table(language).unwrap_or(record);
+            self.fonts.insert(font_name.clone(), table_record(resolved));
+        }
+        Ok(())
+    }
+
     pub fn script_name(&self, name: &str) -> String {
         with_extension(name, &self.script_extension)
     }
@@ -156,6 +322,23 @@ impl GameConfig {
             &self.ui_directory(language),
             &with_extension(file, &self.image_extension),
         )
+    }
+
+    /// Resolves Artemis' image-only message-name convention.
+    ///
+    /// The original message runtime concatenates the localized UI directory,
+    /// `csv.mw.name.file`, and the displayed speaker name, then lowercases the
+    /// complete path. Games using normal text names do not enter this path.
+    pub fn message_name_image(&self, language: &str, speaker: &str) -> Option<(String, f32, f32)> {
+        if self.message_name_mode != "img" || speaker.is_empty() {
+            return None;
+        }
+        let record = self.message_window_entry("name")?;
+        let file = format!("{}{speaker}", record.string("file")?);
+        let key = self.ui_asset(language, &file).to_lowercase();
+        let x = record.integer("x").unwrap_or_default() as f32;
+        let y = record.integer("y").unwrap_or_default() as f32;
+        Some((key, x, y))
     }
 
     pub fn image_directory(&self, alias: &str) -> String {
@@ -207,6 +390,36 @@ impl GameConfig {
             .map(|&(x, y)| (x as f32, y as f32))
     }
 
+    pub fn staff_directory(&self, language: &str) -> Option<String> {
+        self.staff_directories
+            .get(language)
+            .map(|path| directory(path))
+    }
+
+    pub fn staff_bgm(&self, index: usize) -> Option<&str> {
+        self.staff_bgm.get(index).map(String::as_str)
+    }
+
+    #[allow(dead_code)] // Consumed by the table-driven UI integration in Subtask 3.
+    pub fn font(&self, name: &str) -> Option<&TableRecord> {
+        self.fonts.get(name)
+    }
+
+    #[allow(dead_code)] // Consumed by the table-driven UI integration in Subtask 3.
+    pub fn ui_map_entry(&self, name: &str) -> Option<&TableRecord> {
+        self.ui_map.get(name)
+    }
+
+    #[allow(dead_code)] // Consumed by the table-driven UI integration in Subtask 3.
+    pub fn message_window_entry(&self, name: &str) -> Option<&TableRecord> {
+        self.message_window.get(name)
+    }
+
+    #[allow(dead_code)] // Consumed by the framed-foreground integration in Subtask 3.
+    pub fn foreground_frame(&self, name: &str) -> Option<&TableRecord> {
+        self.foreground_frames.get(name)
+    }
+
     fn normalize(&mut self) {
         self.script_path = directory(&self.script_path);
         self.ui_path = directory(&self.ui_path);
@@ -234,6 +447,30 @@ fn assign(target: &mut String, value: Option<&str>) {
     }
 }
 
+fn assign_integer(target: &mut i64, value: Option<i64>) {
+    if let Some(value) = value {
+        *target = value;
+    }
+}
+
+fn value_integer(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(value) => Some(*value as i64),
+        _ => None,
+    }
+}
+
+fn string_array(table: &crate::parser::Table) -> Vec<String> {
+    table
+        .array
+        .iter()
+        .filter_map(|value| match value {
+            Value::String(value) | Value::Identifier(value) => Some(value.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn string_fields(table: &crate::parser::Table) -> BTreeMap<String, String> {
     table
         .fields
@@ -245,6 +482,43 @@ fn string_fields(table: &crate::parser::Table) -> BTreeMap<String, String> {
             _ => None,
         })
         .collect()
+}
+
+fn record_fields(table: Option<&crate::parser::Table>) -> BTreeMap<String, TableRecord> {
+    table
+        .into_iter()
+        .flat_map(|table| &table.fields)
+        .filter_map(|(name, value)| match value {
+            Value::Table(table) => Some((name.clone(), table_record(table))),
+            _ => None,
+        })
+        .collect()
+}
+
+fn table_record(table: &crate::parser::Table) -> TableRecord {
+    let values = table
+        .fields
+        .iter()
+        .filter_map(|(name, value)| match value {
+            Value::Number(value) => Some((name.clone(), *value as i64)),
+            _ => None,
+        })
+        .collect();
+    let strings = string_fields(table);
+    let array = table
+        .array
+        .iter()
+        .filter_map(|value| match value {
+            Value::String(value) | Value::Identifier(value) => Some(value.clone()),
+            Value::Number(value) => Some((*value as i64).to_string()),
+            _ => None,
+        })
+        .collect();
+    TableRecord {
+        values,
+        strings,
+        array,
+    }
 }
 
 fn position_fields(table: &crate::parser::Table) -> BTreeMap<String, (i32, i32)> {
@@ -344,6 +618,7 @@ mod tests {
             font01="font/SourceHanSans-Bold.otf",
             system={ui_path="pc/",image_path="image/hd/",sound_path="sound/ogg/",movie_path="movie/",fg_ext=".png",movie_ext=".wmv",sound_ext=".ogg"},
             mpath={image={fa="face",fg="fg"},sound={vo="voice",bgm="bgm",sysse="sysse"}},
+            staff_bgm={"bgm_ed1","bgm_ed2","bgm_ed3","bgm_ed4"},
             lang={ja="uija/",en="uien/"}
         }
         csv={sysse={brand={id=1,"vo/sys_rur_0001","vo/sys_mik_0001"}}}"#;
@@ -363,6 +638,9 @@ mod tests {
                 "sound/ogg/sysse/vo/sys_mik_0001.ogg"
             ]
         );
+        assert_eq!(config.staff_bgm(0), Some("bgm_ed1"));
+        assert_eq!(config.staff_bgm(3), Some("bgm_ed4"));
+        assert_eq!(config.staff_bgm(4), None);
         assert_eq!(config.movie_path, "movie/");
         assert_eq!(config.movie_extension, ".wmv");
         assert_eq!(config.font_path, "font/SourceHanSans-Bold.otf");
@@ -392,6 +670,139 @@ mod tests {
     }
 
     #[test]
+    fn parses_raspberry_gameplay_and_ui_configuration() {
+        let source = r#"init={
+            fg_trans=400,vague=40,mw_hidetime=100,mw_time=300,
+            select_time=200,select_delay=50,bgm_fade=1500,
+            system={game_width=1280,game_height=720}
+        }
+        csv={
+            font={adv01={left=360,top=552,size=46,width=760,height=500}},
+            ui_map={mp01={x=66,y=516,w=136,h=88,up="mp08",down="mp03"}},
+            fgframe={frame_rts={lv=10,id=2,fx=1100,fy=360}}
+        }"#;
+        let config = GameConfig::from_table_source(source, "Raspberry table").unwrap();
+
+        assert_eq!((config.stage_width, config.stage_height), (1280, 720));
+        assert_eq!(config.foreground_transition_milliseconds, 400);
+        assert_eq!(config.transition_vague, 40);
+        assert_eq!(config.message_milliseconds, 300);
+        let font = config.font("adv01").unwrap();
+        assert_eq!(font.integer("left"), Some(360));
+        assert_eq!(font.integer("size"), Some(46));
+        let map = config.ui_map_entry("mp01").unwrap();
+        assert_eq!(map.integer("x"), Some(66));
+        assert_eq!(map.string("down"), Some("mp03"));
+        assert_eq!(
+            config.foreground_frame("frame_rts").unwrap().integer("fx"),
+            Some(1100)
+        );
+    }
+
+    #[test]
+    fn applies_hamidashi_localized_fonts_without_changing_raspberry_fonts() {
+        let mut config = GameConfig::from_table_source(
+            r#"init={} csv={font={adv01={left=360,top=552,size=46,width=760}}}"#,
+            "base table",
+        )
+        .unwrap();
+        let language = r#"lang={font={
+            adv01={show=999,ja={face="font01",left=360,top=550,size=40,width=740}},
+            notify={face="font01",left=10,top=0,size=30,width=720}
+        }}"#;
+
+        config
+            .apply_language_table_source(language, "Japanese table", "ja")
+            .unwrap();
+
+        let advance = config.font("adv01").unwrap();
+        assert_eq!(advance.integer("size"), Some(40));
+        assert_eq!(advance.integer("top"), Some(550));
+        assert_eq!(advance.integer("width"), Some(740));
+        assert_eq!(advance.integer("show"), None);
+        let notify = config.font("notify").unwrap();
+        assert_eq!(notify.integer("size"), Some(30));
+        assert_eq!(notify.string("face"), Some("font01"));
+    }
+
+    #[test]
+    fn resolves_image_only_message_names_from_native_table_metadata() {
+        let config = GameConfig::from_table_source(
+            r#"init={mw_namemode="img",system={ui_path="pc/",fg_ext=".png"},lang={ja="ja/"}} csv={mw={name={file="mw/name/",x=326,y=507}}}"#,
+            "Hamidashi table",
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.message_name_image("ja", "智宏・華乃"),
+            Some(("pc/ja/mw/name/智宏・華乃.png".to_owned(), 326.0, 507.0))
+        );
+        assert_eq!(config.message_name_image("ja", ""), None);
+    }
+
+    #[test]
+    fn normal_message_names_do_not_resolve_as_images() {
+        let config = GameConfig::from_table_source(
+            r#"init={system={ui_path="pc/",fg_ext=".png"},lang={ja="uija/"}} csv={mw={name={file="mw/mw",x=264,y=477,w=208,h=52}}}"#,
+            "Raspberry table",
+        )
+        .unwrap();
+
+        assert_eq!(config.message_name_image("ja", "華乃"), None);
+    }
+
+    #[test]
+    fn missing_language_font_table_preserves_base_fonts() {
+        let mut config = GameConfig::from_table_source(
+            r#"init={} csv={font={adv01={left=360,top=552,size=46,width=760}}}"#,
+            "base table",
+        )
+        .unwrap();
+
+        config
+            .apply_language_table_source("lang={uihelp={}}", "language table", "ja")
+            .unwrap();
+
+        let advance = config.font("adv01").unwrap();
+        assert_eq!(advance.integer("size"), Some(46));
+        assert_eq!(advance.integer("top"), Some(552));
+    }
+
+    #[test]
+    fn parses_hamidashi_gameplay_message_and_staff_configuration() {
+        let source = r#"init={
+            bg_fade=1000,fg_fade=250,fg_trans=400,vague=40,
+            mw_hidetime=100,mw_time=250,select_time=200,select_delay=50,
+            ui_fade=250,bgm_fade=1500,voice_fadein=250,
+            voice_fadeout=100,voice_fade=150,game_scale={1280,720},
+            system={game_width=1920,game_height=1080},staff={ja="ja/"}
+        }
+        csv={
+            mw={face={id="mw.100",x=0,y=420}},
+            fgframe={frame_ctr={lv=10,id=2,fx=960,fy=360},["出左"]={x=80}}
+        }"#;
+        let config = GameConfig::from_table_source(source, "Hamidashi table").unwrap();
+
+        assert_eq!((config.stage_width, config.stage_height), (1920, 1080));
+        assert_eq!((config.logical_width, config.logical_height), (1280, 720));
+        assert_eq!(config.background_fade_milliseconds, 1000);
+        assert_eq!(config.foreground_fade_milliseconds, 250);
+        assert_eq!(config.message_milliseconds, 250);
+        assert_eq!(config.bgm_fade_milliseconds, 1500);
+        assert_eq!(config.voice_fade_in_milliseconds, 250);
+        assert_eq!(config.voice_fade_out_milliseconds, 100);
+        assert_eq!(config.voice_fade_milliseconds, 150);
+        assert_eq!(config.staff_directory("ja"), Some("ja/".to_owned()));
+        let face = config.message_window_entry("face").unwrap();
+        assert_eq!(face.string("id"), Some("mw.100"));
+        assert_eq!((face.integer("x"), face.integer("y")), (Some(0), Some(420)));
+        assert_eq!(
+            config.foreground_frame("出左").unwrap().integer("x"),
+            Some(80)
+        );
+    }
+
+    #[test]
     fn defaults_to_hamidashi_compatible_layout() {
         let config = GameConfig::default();
 
@@ -404,5 +815,9 @@ mod tests {
             config.sound_asset("vo", "kan/line"),
             "sound/vo/kan/line.ogg"
         );
+        assert_eq!((config.stage_width, config.stage_height), (1280, 720));
+        assert_eq!(config.staff_directory("ja"), None);
+        assert_eq!(config.foreground_transition_milliseconds, 500);
+        assert_eq!(config.transition_vague, 40);
     }
 }

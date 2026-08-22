@@ -33,24 +33,52 @@ fn window_conf() -> Conf {
 #[macroquad::main(window_conf)]
 async fn main() {
     if let Err(error) = run().await {
-        loop {
-            clear_background(Color::new(0.04, 0.02, 0.03, 1.0));
-            draw_text("Artemis AST Runtime error", 50.0, 90.0, 38.0, RED);
-            for (index, line) in format!("{error:#}").lines().enumerate() {
-                draw_text(line, 50.0, 145.0 + index as f32 * 30.0, 24.0, WHITE);
-            }
-            draw_text(
-                "Press Escape to close",
+        show_runtime_error(&error, None).await;
+    }
+}
+
+async fn show_runtime_error(error: &anyhow::Error, font: Option<&Font>) {
+    loop {
+        clear_background(Color::new(0.04, 0.02, 0.03, 1.0));
+        draw_text_ex(
+            "Artemis AST Runtime error",
+            50.0,
+            90.0,
+            TextParams {
+                font,
+                font_size: 38,
+                color: RED,
+                ..Default::default()
+            },
+        );
+        for (index, line) in format!("{error:#}").lines().enumerate() {
+            draw_text_ex(
+                line,
                 50.0,
-                screen_height() - 50.0,
-                22.0,
-                GRAY,
+                145.0 + index as f32 * 30.0,
+                TextParams {
+                    font,
+                    font_size: 24,
+                    color: WHITE,
+                    ..Default::default()
+                },
             );
-            if is_key_pressed(KeyCode::Escape) {
-                break;
-            }
-            next_frame().await;
         }
+        draw_text_ex(
+            "Press Escape to close",
+            50.0,
+            screen_height() - 50.0,
+            TextParams {
+                font,
+                font_size: 22,
+                color: GRAY,
+                ..Default::default()
+            },
+        );
+        if is_key_pressed(KeyCode::Escape) {
+            break;
+        }
+        next_frame().await;
     }
 }
 
@@ -103,7 +131,14 @@ async fn run() -> Result<()> {
         Some(script) => script,
         None => launcher(&scripts, &flowchart, &start_script, font.as_ref()).await?,
     };
-    Engine::load(assets, &script)?.run(font.as_ref()).await
+    let engine_result = match Engine::load(assets, &script) {
+        Ok(engine) => engine.run(font.as_ref()).await,
+        Err(error) => Err(error),
+    };
+    if let Err(error) = engine_result {
+        show_runtime_error(&error, font.as_ref()).await;
+    }
+    Ok(())
 }
 
 async fn game_selector(games: &[GameSource]) -> Result<GameSource> {

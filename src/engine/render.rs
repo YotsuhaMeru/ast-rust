@@ -119,9 +119,10 @@ impl Engine {
         if frames.is_empty() {
             return;
         }
+        let stage = self.stage_size();
         let target = self
             .frame_render_target
-            .get_or_insert_with(|| render_target(STAGE_W as u32, STAGE_H as u32))
+            .get_or_insert_with(|| render_target(stage.x as u32, stage.y as u32))
             .clone();
         target.texture.set_filter(FilterMode::Linear);
         if self.frame_mask_material.is_none() {
@@ -151,7 +152,7 @@ impl Engine {
         };
 
         for frame in frames {
-            let mut target_camera = stage_camera();
+            let mut target_camera = stage_camera(stage.x, stage.y);
             target_camera.render_target = Some(target.clone());
             set_camera(&target_camera);
             clear_background(Color::new(0.0, 0.0, 0.0, 0.0));
@@ -164,7 +165,7 @@ impl Engine {
                     0.0,
                     WHITE,
                     DrawTextureParams {
-                        dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                        dest_size: Some(stage),
                         ..Default::default()
                     },
                 );
@@ -198,7 +199,7 @@ impl Engine {
                 }
             }
 
-            set_camera(&stage_camera());
+            set_camera(&stage_camera(stage.x, stage.y));
             let Some(mask_key) = self.resolve_image(&frame.frame, ":mask/") else {
                 continue;
             };
@@ -207,14 +208,14 @@ impl Engine {
             };
             material.set_texture("FrameMask", mask);
             gl_use_material(&material);
-            let x = framed_foreground_offset(frame, now);
+            let offset = framed_foreground_offset(frame, now);
             draw_texture_ex(
                 &target.texture,
-                x,
-                0.0,
+                offset.x,
+                offset.y,
                 Color::new(1.0, 1.0, 1.0, alpha),
                 DrawTextureParams {
-                    dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                    dest_size: Some(stage),
                     flip_y: true,
                     ..Default::default()
                 },
@@ -223,12 +224,18 @@ impl Engine {
             if let Some(frame_key) = self.resolve_image(&frame.frame, ":fgf/")
                 && let Some(texture) = self.texture(&frame_key).await
             {
-                draw_texture(&texture, x, 0.0, Color::new(1.0, 1.0, 1.0, alpha));
+                draw_texture(
+                    &texture,
+                    offset.x,
+                    offset.y,
+                    Color::new(1.0, 1.0, 1.0, alpha),
+                );
             }
         }
     }
 
     pub(super) async fn draw_scene(&mut self, scene: &SceneSnapshot, now: f64, alpha: f32) {
+        let stage = self.stage_size();
         let tint = Color::new(1.0, 1.0, 1.0, alpha);
         if let Some(layer) = &scene.base_background_layer {
             self.draw_background_layers(std::slice::from_ref(layer), false, now, alpha)
@@ -242,7 +249,7 @@ impl Engine {
                 0.0,
                 tint,
                 DrawTextureParams {
-                    dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                    dest_size: Some(stage),
                     ..Default::default()
                 },
             );
@@ -338,8 +345,51 @@ impl Engine {
         gl_use_default_material();
     }
 
+    async fn draw_message_name_image(&mut self, speaker: &str) -> bool {
+        let Some((key, x, y)) = self.assets.config().message_name_image("ja", speaker) else {
+            return false;
+        };
+        if !self.assets.contains(&key) {
+            return false;
+        }
+        let Some(texture) = self.texture(&key).await else {
+            return false;
+        };
+        draw_texture(&texture, x, y, WHITE);
+        true
+    }
+
+    async fn draw_dialogue_sprite(&mut self, sprite: Option<&DialogueSprite>, now: f64) -> bool {
+        let Some(sprite) = sprite else {
+            return false;
+        };
+        let Some(texture) = self.texture(&sprite.key).await else {
+            return false;
+        };
+        let frame = if sprite.frames > 1 {
+            ((now * 1000.0 / sprite.frame_milliseconds) as usize) % sprite.frames
+        } else {
+            0
+        };
+        let mut source = sprite.source;
+        source.x += source.w * frame as f32;
+        draw_texture_ex(
+            &texture,
+            sprite.destination.x,
+            sprite.destination.y,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(sprite.destination.w, sprite.destination.h)),
+                source: Some(source),
+                ..Default::default()
+            },
+        );
+        true
+    }
+
     pub(super) async fn draw(&mut self, view: Viewport, font: Option<&Font>) {
         clear_background(BLACK);
+        let stage = self.stage_size();
         let now = get_time();
         let quake_offset = self
             .quake
@@ -351,7 +401,7 @@ impl Engine {
         {
             self.quake = None;
         }
-        let mut camera = stage_camera();
+        let mut camera = stage_camera(stage.x, stage.y);
         camera.target -= quake_offset;
         set_camera(&camera);
         let transition = self.transition.clone().and_then(|effect| {
@@ -398,22 +448,53 @@ impl Engine {
                 0.0,
                 WHITE,
                 DrawTextureParams {
-                    dest_size: Some(vec2(STAGE_W, STAGE_H)),
+                    dest_size: Some(stage),
                     ..Default::default()
                 },
             );
         }
         if let Some(tone) = &self.color_tone {
-            draw_color_tone(tone);
+            draw_color_tone(tone, stage.x, stage.y);
         }
         if self.message_visible
-            && let Some(line) = &self.dialogue
+            && let Some(line) = self.dialogue.clone()
         {
-            let has_portrait = self.active_portrait.is_some();
+            let dialogue_layout = DialogueLayout::from_config(self.assets.config());
+            let window_drawn = self
+                .draw_dialogue_sprite(dialogue_layout.window_sprite.as_ref(), now)
+                .await;
+            let speaker_drawn = !line.speaker.is_empty()
+                && self
+                    .draw_dialogue_sprite(dialogue_layout.speaker_sprite.as_ref(), now)
+                    .await;
+            let speaker_image_drawn = self.draw_message_name_image(&line.speaker).await;
             let visible_characters = self.visible_message_characters();
-            draw_dialogue(line, font, has_portrait, visible_characters);
+            draw_dialogue(
+                &line,
+                font,
+                &dialogue_layout,
+                visible_characters,
+                (window_drawn, speaker_drawn, true, speaker_image_drawn),
+            );
+            let glyph_drawn = self
+                .draw_dialogue_sprite(dialogue_layout.glyph_sprite.as_ref(), now)
+                .await;
+            if !glyph_drawn {
+                draw_text_ex(
+                    "▼",
+                    dialogue_layout.glyph.x,
+                    dialogue_layout.glyph.y + dialogue_layout.glyph.h,
+                    TextParams {
+                        font,
+                        font_size: (dialogue_layout.glyph.h * 0.6).max(1.0) as u16,
+                        color: SKYBLUE,
+                        ..Default::default()
+                    },
+                );
+            }
             if let Some(portrait) = self.active_portrait.clone() {
-                self.draw_message_portrait(&portrait).await;
+                self.draw_message_portrait(&portrait, dialogue_layout.portrait_offset)
+                    .await;
             }
         }
         if self.wait == WaitState::Choice {
@@ -428,7 +509,7 @@ impl Engine {
         }
         if let Some(effect) = self.flash {
             if let Some(color) = flash_color(effect, now) {
-                draw_rectangle(0.0, 0.0, STAGE_W, STAGE_H, color);
+                draw_rectangle(0.0, 0.0, stage.x, stage.y, color);
             } else {
                 self.flash = None;
             }
@@ -440,8 +521,11 @@ impl Engine {
                 self.skip,
                 &self.status,
                 &self.script_name,
-                (self.preload_queue.len() + self.preload_active).min(self.preload_total),
-                self.preload_total,
+                (
+                    (self.preload_queue.len() + self.preload_active).min(self.preload_total),
+                    self.preload_total,
+                ),
+                stage.x,
             );
         }
         if self.settings.show_debug_info {
@@ -459,20 +543,23 @@ impl Engine {
             );
         }
         if let Some(ui) = self.settings_ui {
-            draw_settings(font, &self.settings, ui);
+            draw_settings(font, &self.settings, ui, stage.x, stage.y);
         }
         set_default_camera();
         let _ = view;
     }
 
-    pub(super) async fn draw_message_portrait(&mut self, portrait: &MessagePortrait) {
-        const WINDOW_OFFSET: Vec2 = Vec2::new(0.0, 420.0);
+    pub(super) async fn draw_message_portrait(
+        &mut self,
+        portrait: &MessagePortrait,
+        window_offset: Vec2,
+    ) {
         let Some(body_key) = self.resolve_image(&portrait.file, &portrait.path) else {
             return;
         };
         let body_position =
             self.foreground_image_position("", &portrait.file, &portrait.file, &body_key)
-                + WINDOW_OFFSET;
+                + window_offset;
         if let Some(texture) = self.texture(&body_key).await {
             draw_texture(&texture, body_position.x, body_position.y, WHITE);
         }
@@ -480,7 +567,7 @@ impl Engine {
             && let Some(face_key) = self.resolve_image(face, &portrait.path)
         {
             let face_position =
-                self.foreground_image_position("", &portrait.file, face, &face_key) + WINDOW_OFFSET;
+                self.foreground_image_position("", &portrait.file, face, &face_key) + window_offset;
             if let Some(texture) = self.texture(&face_key).await {
                 draw_texture(&texture, face_position.x, face_position.y, WHITE);
             }
@@ -488,32 +575,6 @@ impl Engine {
     }
 
     pub(super) async fn draw_external_map(&mut self) {
-        const BUTTON_RECTS: [Rect; 8] = [
-            Rect::new(66.0, 516.0, 136.0, 88.0),
-            Rect::new(236.0, 610.0, 136.0, 88.0),
-            Rect::new(196.0, 410.0, 136.0, 88.0),
-            Rect::new(419.0, 516.0, 136.0, 88.0),
-            Rect::new(889.0, 116.0, 136.0, 88.0),
-            Rect::new(948.0, 305.0, 136.0, 88.0),
-            Rect::new(693.0, 117.0, 136.0, 88.0),
-            Rect::new(239.0, 221.0, 136.0, 88.0),
-        ];
-        const MARKER_POSITIONS: [Vec2; 8] = [
-            Vec2::new(50.0, 394.0),
-            Vec2::new(225.0, 489.0),
-            Vec2::new(182.0, 290.0),
-            Vec2::new(405.0, 394.0),
-            Vec2::new(875.0, 1.0),
-            Vec2::new(934.0, 184.0),
-            Vec2::new(679.0, 0.0),
-            Vec2::new(225.0, 101.0),
-        ];
-        const SYSTEM_BUTTONS: [(Rect, f32); 3] = [
-            (Rect::new(783.0, 677.0, 136.0, 36.0), 264.0),
-            (Rect::new(956.0, 677.0, 136.0, 36.0), 300.0),
-            (Rect::new(1123.0, 677.0, 136.0, 36.0), 336.0),
-        ];
-
         let Some(map) = self.external_map.clone() else {
             return;
         };
@@ -525,7 +586,8 @@ impl Engine {
         };
         draw_texture(&background, 0.0, 0.0, WHITE);
 
-        let mouse = mouse_stage_position();
+        let stage = self.stage_size();
+        let mouse = mouse_stage_position(stage.x, stage.y);
         let mouse_moved = self.choice_mouse_position != Some(mouse);
         let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
         if mouse_moved {
@@ -540,65 +602,65 @@ impl Engine {
         };
 
         for marker in &map.markers {
-            let position = MARKER_POSITIONS[marker.location - 1];
+            let Some(position) = map.layout.marker_positions.get(marker.location - 1) else {
+                continue;
+            };
+            let Some(source) = map.layout.marker_sources.get(marker.route_index).copied() else {
+                continue;
+            };
             draw_texture_ex(
                 &sprites,
                 position.x,
                 position.y,
                 WHITE,
                 DrawTextureParams {
-                    source: Some(Rect::new(
-                        marker.route_index as f32 * 160.0,
-                        264.0,
-                        160.0,
-                        208.0,
-                    )),
+                    source: Some(source),
                     ..Default::default()
                 },
             );
         }
 
-        for location in 1..=8 {
-            let rect = BUTTON_RECTS[location - 1];
+        for (index, button) in map.layout.buttons.iter().enumerate() {
+            let location = index + 1;
             let marker = marker_at(location);
-            let hovered = marker.is_some() && rect.contains(mouse);
+            let hovered = marker.is_some() && button.rect.contains(mouse);
             if hovered && (mouse_moved || mouse_clicked) {
                 self.focused_choice = marker.map(|marker| marker.choice_index);
             }
             let focused =
                 marker.is_some_and(|marker| self.focused_choice == Some(marker.choice_index));
-            let source_y = external_map_button_source_y(marker.is_some(), focused);
+            let source = if marker.is_none() {
+                button.disabled
+            } else if focused {
+                button.focused
+            } else {
+                button.normal
+            };
             draw_texture_ex(
                 &sprites,
-                rect.x,
-                rect.y,
+                button.rect.x,
+                button.rect.y,
                 WHITE,
                 DrawTextureParams {
-                    source: Some(Rect::new(
-                        (location - 1) as f32 * 136.0,
-                        source_y,
-                        136.0,
-                        88.0,
-                    )),
+                    source: Some(source),
                     ..Default::default()
                 },
             );
         }
 
-        for (index, (rect, source_y)) in SYSTEM_BUTTONS.into_iter().enumerate() {
-            let hovered = rect.contains(mouse);
+        for (index, button) in map.layout.system_buttons.iter().enumerate() {
+            let hovered = button.rect.contains(mouse);
             draw_texture_ex(
                 &sprites,
-                rect.x,
-                rect.y,
+                button.rect.x,
+                button.rect.y,
                 WHITE,
                 DrawTextureParams {
-                    source: Some(Rect::new(
-                        if hovered { 776.0 } else { 640.0 },
-                        source_y,
-                        136.0,
-                        36.0,
-                    )),
+                    source: Some(if hovered {
+                        button.focused
+                    } else {
+                        button.normal
+                    }),
                     ..Default::default()
                 },
             );
@@ -638,10 +700,11 @@ impl Engine {
     }
 
     pub(super) async fn draw_choices(&mut self, font: Option<&Font>) {
+        let stage = self.stage_size();
         let width = 760.0;
         let height = 64.0;
-        let start_y = (STAGE_H - self.choices.len() as f32 * 78.0) * 0.5;
-        let mouse = mouse_stage_position();
+        let start_y = (stage.y - self.choices.len() as f32 * 78.0) * 0.5;
+        let mouse = mouse_stage_position(stage.x, stage.y);
         let mouse_moved = self.choice_mouse_position != Some(mouse);
         let mouse_clicked = is_mouse_button_pressed(MouseButton::Left);
         if mouse_moved {
@@ -650,7 +713,7 @@ impl Engine {
         }
         for (index, choice) in self.choices.iter().enumerate() {
             let rect = Rect::new(
-                (STAGE_W - width) * 0.5,
+                (stage.x - width) * 0.5,
                 start_y + index as f32 * 78.0,
                 width,
                 height,
@@ -689,6 +752,7 @@ impl Engine {
     }
 }
 
+#[cfg(test)]
 pub(super) fn external_map_button_source_y(enabled: bool, focused: bool) -> f32 {
     if !enabled {
         176.0
