@@ -30,6 +30,14 @@ pub struct Dialogue {
     pub font_spans: Vec<FontSpan>,
     pub voice_file: Option<String>,
     pub voice_character: Option<String>,
+    pub delayed_commands: Vec<DelayedCommands>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DelayedCommands {
+    /// One-based index into the voice's SLI labels (`vl01`, `vl02`, ...).
+    pub marker: usize,
+    pub commands: Vec<Command>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,8 +113,9 @@ impl Script {
                 block_names.insert(name.as_str(), index);
                 script.blocks.push(Block::from_table(block_table));
                 if let Some(text) = block_table.get("text")
-                    && let Some(dialogue) = Dialogue::from_value(text)
+                    && let Some(mut dialogue) = Dialogue::from_value(text)
                 {
+                    dialogue.delayed_commands = delayed_commands(block_table);
                     script.dialogue.insert(index + 1, dialogue);
                 }
                 if let Some(choices) = block_table
@@ -317,8 +326,36 @@ impl Dialogue {
                 .as_ref()
                 .and_then(|item| item.string("ch"))
                 .map(str::to_owned),
+            delayed_commands: Vec::new(),
         })
     }
+}
+
+fn delayed_commands(block: &Table) -> Vec<DelayedCommands> {
+    let Some(delay) = block.table("delay") else {
+        return Vec::new();
+    };
+    let mut events = delay
+        .fields
+        .iter()
+        .filter_map(|(name, value)| {
+            let marker = name.strip_prefix("vl")?.parse::<usize>().ok()?;
+            let Value::Table(commands) = value else {
+                return None;
+            };
+            Some(DelayedCommands {
+                marker,
+                commands: commands
+                    .array
+                    .iter()
+                    .filter_map(Command::from_value)
+                    .collect(),
+            })
+        })
+        .filter(|event| !event.commands.is_empty())
+        .collect::<Vec<_>>();
+    events.sort_by_key(|event| event.marker);
+    events
 }
 
 fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
@@ -469,8 +506,11 @@ fn dialogue_text(table: &Table) -> (String, Vec<Ruby>, Vec<FontSpan>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{assets::AssetSource, parser::parse_document};
-    use artemis_ast_runtime::pfs::{self, Archive};
+    use crate::{
+        assets::AssetSource,
+        parser::parse_document,
+        pfs::{self, Archive},
+    };
     use std::{
         collections::{BTreeSet, HashSet},
         fs,

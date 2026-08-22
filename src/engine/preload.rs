@@ -359,6 +359,9 @@ fn add_preload_image(images: &mut HashSet<String>, assets: &AssetSource, file: &
         }
     }
     let descriptor = image_animation_descriptor(assets.config(), file, path);
+    if !assets.contains(&descriptor) {
+        return;
+    }
     let Ok(source) = assets.read_string(&descriptor) else {
         return;
     };
@@ -403,8 +406,19 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                 "fg" => {
                     if let Some(file) = command.string("file") {
                         let path = command.string("path").unwrap_or(":fg/");
-                        add_preload_image(&mut images, assets, file, path);
-                        if matches!(command.integer("mode"), Some(1 | 3)) {
+                        let mode = command.integer("mode");
+                        // Mode 1 only updates the message-window portrait. Looking
+                        // for its body and face in the stage directory is not only
+                        // unnecessary: Hamidashi's `suk` portrait exists solely in
+                        // `fg/suk/fa`, so native stage-path probes are guaranteed to
+                        // miss and must not be treated as descriptor loads.
+                        if mode != Some(1) {
+                            add_preload_image(&mut images, assets, file, path);
+                            if let Some(face) = command.string("face") {
+                                add_preload_image(&mut images, assets, face, path);
+                            }
+                        }
+                        if matches!(mode, Some(1 | 3)) {
                             let portrait_path = message_portrait_path(path);
                             add_preload_image(
                                 &mut images,
@@ -415,9 +429,6 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                             if let Some(face) = command.string("face") {
                                 add_preload_image(&mut images, assets, face, &portrait_path);
                             }
-                        }
-                        if let Some(face) = command.string("face") {
-                            add_preload_image(&mut images, assets, face, path);
                         }
                     }
                 }
@@ -451,15 +462,9 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                             images.insert(key);
                         }
                     }
-                    if let Some(group) = command.string("sysvo") {
-                        sounds.extend(
-                            assets
-                                .config()
-                                .system_voice_assets(group)
-                                .into_iter()
-                                .filter(|key| assets.contains(key)),
-                        );
-                    }
+                    // System voices are intentionally loaded when played. Voice
+                    // clips are generally one-shot and preloading them can retain
+                    // a large portion of a game's voice archive in memory.
                 }
                 "bgm" => {
                     if command.integer("stop") != Some(1)
@@ -491,47 +496,42 @@ pub(super) fn script_preload_assets(assets: &AssetSource, script: &Script) -> Sc
                         }
                     }
                 }
-                "lvo" => {
-                    if command.integer("stop") != Some(1)
-                        && let Some(file) = command.string("file")
-                    {
-                        let mut candidates = vec![assets.config().sound_asset("bgv", file)];
-                        if let Some(character) = command.string("ch") {
-                            candidates.push(
-                                assets
-                                    .config()
-                                    .sound_asset("vo", &crate::config::join(character, file)),
-                            );
-                        }
-                        candidates.push(assets.config().sound_asset("vo", file));
-                        if let Some(candidate) = candidates
-                            .into_iter()
-                            .find(|candidate| assets.contains(candidate))
-                        {
-                            sounds.insert(candidate);
-                        }
-                    }
-                }
-                "vo2" => {
-                    if let Some(file) = command.string("file") {
-                        let mut candidates = Vec::new();
-                        if let Some(character) = command.string("ch") {
-                            candidates.push(
-                                assets
-                                    .config()
-                                    .sound_asset("vo", &crate::config::join(character, file)),
-                            );
-                        }
-                        candidates.push(assets.config().sound_asset("vo", file));
-                        if let Some(candidate) = candidates
-                            .into_iter()
-                            .find(|candidate| assets.contains(candidate))
-                        {
-                            sounds.insert(candidate);
-                        }
-                    }
-                }
+                // Voice, system-voice, and loop-voice data is deliberately not
+                // part of script preloading. It is read on demand by playback.
+                "lvo" | "vo2" => {}
                 _ => {}
+            }
+        }
+    }
+
+    for dialogue in script.dialogue.values() {
+        for command in dialogue
+            .delayed_commands
+            .iter()
+            .flat_map(|event| &event.commands)
+            .filter(|command| command.name == "fg")
+        {
+            let Some(file) = command.string("file") else {
+                continue;
+            };
+            let path = command.string("path").unwrap_or(":fg/");
+            if command.integer("mode") == Some(3) {
+                add_preload_image(&mut images, assets, file, path);
+                if let Some(face) = command.string("face") {
+                    add_preload_image(&mut images, assets, face, path);
+                }
+            }
+            if matches!(command.integer("mode"), Some(1 | 3)) {
+                let portrait_path = message_portrait_path(path);
+                add_preload_image(
+                    &mut images,
+                    assets,
+                    &message_portrait_file(file),
+                    &portrait_path,
+                );
+                if let Some(face) = command.string("face") {
+                    add_preload_image(&mut images, assets, face, &portrait_path);
+                }
             }
         }
     }

@@ -1,4 +1,4 @@
-use super::scene::foreground_changes_composition;
+use super::scene::{apply_foreground_to, foreground_changes_composition};
 use super::*;
 
 impl Engine {
@@ -233,6 +233,85 @@ impl Engine {
         }
     }
 
+    pub(super) fn schedule_delayed_message_events(&mut self) {
+        self.delayed_message_events.clear();
+        let Some(dialogue) = self.dialogue.as_ref() else {
+            return;
+        };
+        let voiced = dialogue.voice_file.is_some();
+        let marker_seconds = self.voice.as_ref().and_then(|voice| {
+            let audio = self.assets.read(&voice.active_key).ok()?;
+            let sample_rate = audio::ogg_sample_rate(&audio)?;
+            let sli_key = format!("{}.sli", voice.active_key);
+            if !self.assets.contains(&sli_key) {
+                return None;
+            }
+            let sli = self.assets.read(&sli_key).ok()?;
+            Some(
+                audio::sli_label_positions(&sli)
+                    .into_iter()
+                    .map(|position| position as f64 / f64::from(sample_rate))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        self.delayed_message_events = dialogue
+            .delayed_commands
+            .iter()
+            .map(|event| {
+                let seconds = marker_seconds
+                    .as_ref()
+                    .and_then(|times| {
+                        event
+                            .marker
+                            .checked_sub(1)
+                            .and_then(|index| times.get(index))
+                    })
+                    .copied()
+                    .unwrap_or_else(|| {
+                        if voiced {
+                            event.marker as f64
+                        } else {
+                            event.marker.saturating_sub(1) as f64
+                        }
+                    });
+                DelayedMessageEvent {
+                    deadline: self.message_started + seconds,
+                    commands: event.commands.clone(),
+                }
+            })
+            .collect();
+    }
+
+    pub(super) fn update_delayed_message_events(&mut self) {
+        let now = get_time();
+        while self
+            .delayed_message_events
+            .front()
+            .is_some_and(|event| self.skip || now >= event.deadline)
+        {
+            let event = self
+                .delayed_message_events
+                .pop_front()
+                .expect("front event was present");
+            for command in event.commands {
+                if command.name == "fg" && command.integer("mode") == Some(3) {
+                    self.apply_foreground_command(&command);
+                    refresh_active_message_portrait(
+                        &mut self.active_portrait,
+                        &self.portrait_candidates,
+                        command.string("ch"),
+                    );
+                } else {
+                    apply_delayed_message_portrait(
+                        &mut self.active_portrait,
+                        &mut self.portrait_candidates,
+                        &command,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn should_advance(&mut self) -> bool {
         if self.settings_ui.is_some() {
             return false;
@@ -281,6 +360,7 @@ impl Engine {
         self.wait = WaitState::None;
         self.dialogue = None;
         self.active_portrait = None;
+        self.delayed_message_events.clear();
         loop {
             if self.position.block >= self.script.blocks.len() {
                 self.stop_all_audio();
@@ -330,6 +410,7 @@ impl Engine {
                         self.play_voice(&file, voice_character.as_deref()).await;
                     }
                 }
+                self.schedule_delayed_message_events();
                 self.wait = WaitState::Dialogue;
                 self.auto_started = get_time();
                 return Ok(true);
@@ -383,6 +464,11 @@ impl Engine {
                     return Ok(true);
                 }
             }
+            // Native route scripts use this hook to hide their optional social-feed
+            // overlay before returning. The runtime has no such overlay, so mode=0
+            // is an explicit compatibility no-op rather than an unknown command.
+            "ex" if command.string("func") == Some("tweet")
+                && command.integer("mode") == Some(0) => {}
             "eval" => {
                 if let Some(expression) = command.string("exp")
                     && !evaluate_flag_expression(&mut self.flags, expression)
@@ -1536,6 +1622,37 @@ pub(super) fn foreground_animation_defaults(action: &str) -> Option<(f64, f64)> 
         "rlr" => Some((120.0, 12.0)),
         "quake" => Some((450.0, 8.0)),
         _ => None,
+    }
+}
+
+pub(super) fn apply_delayed_message_portrait(
+    active_portrait: &mut Option<MessagePortrait>,
+    portrait_candidates: &mut HashMap<String, MessagePortrait>,
+    command: &Command,
+) {
+    if command.name != "fg" || command.integer("mode") != Some(1) {
+        return;
+    }
+    let character = command.string("ch");
+    let mut ignored_stage = Vec::new();
+    apply_foreground_to(&mut ignored_stage, portrait_candidates, command);
+    refresh_active_message_portrait(active_portrait, portrait_candidates, character);
+}
+
+fn refresh_active_message_portrait(
+    active_portrait: &mut Option<MessagePortrait>,
+    portrait_candidates: &HashMap<String, MessagePortrait>,
+    character: Option<&str>,
+) {
+    let Some(character) = character else {
+        return;
+    };
+    if active_portrait
+        .as_ref()
+        .is_some_and(|portrait| portrait.character == character)
+        && let Some(replacement) = portrait_candidates.get(character)
+    {
+        *active_portrait = Some(replacement.clone());
     }
 }
 

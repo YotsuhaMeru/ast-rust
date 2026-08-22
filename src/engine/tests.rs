@@ -1,8 +1,8 @@
 use super::{
     AudioGainTween, BgmPlayback, Choice, ChoiceDestination, ChoiceResolution, EffectPlayback,
-    ExternalMapMarker, FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation, SaveData,
-    SceneSnapshot, TransitionInput, auto_choice_number, choice_by_number, choice_option_caption,
-    configured_stage_size, external_map_content,
+    ExternalMapMarker, FramedForeground, ImageLayer, ImageTween, Layer, LayerAnimation,
+    MessagePortrait, SaveData, SceneSnapshot, TransitionInput, auto_choice_number,
+    choice_by_number, choice_option_caption, configured_stage_size, external_map_content,
     graphics::{
         DialogueLayout, image_animation_descriptor, image_base_path, image_candidates,
         parse_image_animation, parse_image_composite, png_position,
@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     assets::AssetSource,
-    ast::Command,
+    ast::{Command, Script},
     config::GameConfig,
     parser::{Table, Value, parse_document},
 };
@@ -961,6 +961,33 @@ fn preloads_raspberry_cut_image_pieces() {
 }
 
 #[test]
+fn preloads_seleob_delayed_message_face_assets() {
+    let root = std::path::Path::new("dev/unpacked_assets_seleob");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = Script::load_source(
+        r#"ast={block_00000={{"text"},delay={vl01={{"fg",ch="バアさん",file="baa_noa0200",face="a0015",mode=3,path=":fg/baa/no/"}}},text={ja={{"台詞"}}}}}"#,
+        "delayed-portrait-preload-test",
+    )
+    .unwrap();
+    let preload = script_preload_assets(&assets, &script);
+
+    for expected in [
+        "image/fg/baa/no/baa_noa0200.png",
+        "image/fg/baa/no/a0015.png",
+        "image/fg/baa/fa/baa_noa0200.png",
+        "image/fg/baa/fa/a0015.png",
+    ] {
+        assert!(
+            preload.images.iter().any(|key| key == expected),
+            "missing delayed asset {expected}"
+        );
+    }
+}
+
+#[test]
 fn preloads_raspberry_message_portrait_from_dedicated_face_directory() {
     let root = std::path::Path::new("dev/unpacked_assets_raspberry");
     if !root.is_dir() {
@@ -983,6 +1010,31 @@ fn preloads_raspberry_message_portrait_from_dedicated_face_directory() {
             "missing {expected}"
         );
     }
+}
+
+#[test]
+fn preloads_hamidashi_fa_only_message_portrait_without_stage_probes() {
+    let root = std::path::Path::new("dev/unpacked_assets_hamidashi");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let script = crate::ast::Script::load_source(
+        r#"ast={{{"fg",ch="資正",face="a0002",file="suk_noa0000",head="suk_noa",id=20,mode=1,path=":fg/suk/no/"}}},text={},label={}"#,
+        "hamidashi-fa-only-portrait-test",
+    )
+    .unwrap();
+
+    let preload = script_preload_assets(&assets, &script);
+
+    assert_eq!(
+        preload.images,
+        [
+            "image/fg/suk/fa/a0002.png",
+            "image/fg/suk/fa/suk_noa0000.png"
+        ]
+    );
+    assert!(preload.images.iter().all(|path| !path.contains("/suk/no/")));
 }
 
 #[test]
@@ -1087,6 +1139,44 @@ fn foreground_type_replacement_does_not_change_composition() {
         &addition
     ));
     assert!(foreground_changes_composition(&[existing], &removal));
+}
+
+#[test]
+fn seleob_delay_slots_parse_voice_marker_foreground_changes() {
+    let script = Script::load_source(
+        r#"ast={block_00000={{"fg",ch="花",file="han_noa0200",face="a0001",mode=1,path=":fg/han/no/"},{"text"},delay={vl02={{"fg",ch="花",file="han_noa0210",face="a0022",mode=1,path=":fg/han/no/"}}},text={vo={{"vo",file="fem_han_00001",ch="han"}},ja={{name={"花"},"台詞",{"rt2"}}}}}}"#,
+        "seleob-delay-test",
+    )
+    .unwrap();
+
+    let line = script.dialogue_for_block(0).unwrap();
+    assert_eq!(line.delayed_commands.len(), 1);
+    assert_eq!(line.delayed_commands[0].marker, 2);
+    let command = &line.delayed_commands[0].commands[0];
+    assert_eq!(command.name, "fg");
+    assert_eq!(command.string("face"), Some("a0022"));
+}
+
+#[test]
+fn delayed_mode_one_changes_active_message_face_without_stage_layer() {
+    let command = foreground_command(
+        r#"{{"fg",ch="花",file="han_noa0210",face="a0022",mode=1,path=":fg/han/no/"}}"#,
+    );
+    let original = MessagePortrait {
+        character: "花".to_owned(),
+        file: "han_noa0200".to_owned(),
+        face: Some("a0001".to_owned()),
+        path: ":fa/han/fa/".to_owned(),
+    };
+    let mut active = Some(original.clone());
+    let mut portraits = HashMap::from([("花".to_owned(), original)]);
+
+    super::runtime::apply_delayed_message_portrait(&mut active, &mut portraits, &command);
+
+    let active = active.unwrap();
+    assert_eq!(active.file, "han_noa0210");
+    assert_eq!(active.face.as_deref(), Some("a0022"));
+    assert_eq!(active.path, ":fa/han/fa/");
 }
 
 #[test]
@@ -1848,15 +1938,15 @@ fn collects_raspberry_brand_logo_images_from_table_ui_layout() {
             "missing {expected}"
         );
     }
-    for expected in [
+    for voice in [
         "sound/ogg/sysse/vo/sys_rur_0001.ogg",
         "sound/ogg/sysse/vo/sys_mik_0001.ogg",
         "sound/ogg/sysse/vo/sys_you_0001.ogg",
         "sound/ogg/sysse/vo/sys_min_0001.ogg",
     ] {
         assert!(
-            preload.sounds.iter().any(|path| path == expected),
-            "missing {expected}"
+            !preload.sounds.iter().any(|path| path == voice),
+            "system voice must be loaded on demand: {voice}"
         );
     }
     assert!(preload.images.iter().all(|path| assets.contains(path)));

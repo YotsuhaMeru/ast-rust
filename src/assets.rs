@@ -1,6 +1,8 @@
-use crate::config::GameConfig;
+use crate::{
+    config::GameConfig,
+    pfs::{self, Archive, Entry, ReadJob},
+};
 use anyhow::{Context, Result};
-use artemis_ast_runtime::pfs::{self, Archive, Entry, ReadJob};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -200,6 +202,19 @@ impl AssetSource {
     }
 
     pub fn list_scripts(&self) -> Result<Vec<String>> {
+        let mut scripts = self.list_all_scripts()?;
+        let extension = self.0.config.script_extension.to_ascii_lowercase();
+        let brand_script = self.0.config.brand_script_name().to_ascii_lowercase();
+        let pack_script = format!("pack{extension}");
+        scripts.retain(|name| {
+            let lower = name.to_ascii_lowercase();
+            !lower.starts_with("scene_") && lower != brand_script && lower != pack_script
+        });
+        Ok(scripts)
+    }
+
+    /// Lists every top-level AST, including launcher-hidden brand, scene, and pack scripts.
+    pub fn list_all_scripts(&self) -> Result<Vec<String>> {
         let script_path = self.0.config.script_path.trim_end_matches('/');
         let archive_prefix = format!("{}/", normalize_str(script_path));
         let mut scripts = match &self.0.kind {
@@ -215,15 +230,7 @@ impl AssetSource {
                 .collect::<Vec<_>>(),
         };
         let extension = self.0.config.script_extension.to_ascii_lowercase();
-        let brand_script = self.0.config.brand_script_name().to_ascii_lowercase();
-        let pack_script = format!("pack{extension}");
-        scripts.retain(|name| {
-            let lower = name.to_ascii_lowercase();
-            lower.ends_with(&extension)
-                && !lower.starts_with("scene_")
-                && lower != brand_script
-                && lower != pack_script
-        });
+        scripts.retain(|name| name.to_ascii_lowercase().ends_with(&extension));
         scripts.sort();
         scripts.dedup();
         Ok(scripts)
@@ -277,7 +284,7 @@ fn native_path(path: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::{AssetSource, effective_parent, normalize_str};
-    use artemis_ast_runtime::pfs::{self, ArchiveBuilder};
+    use crate::pfs::{self, ArchiveBuilder};
     use std::{
         fs,
         path::{Path, PathBuf},
@@ -344,6 +351,31 @@ mod tests {
 
         fs::remove_dir_all(directory).unwrap();
     }
+    #[test]
+    fn launcher_filter_preserves_all_scripts_for_diagnostics() {
+        let directory = std::env::temp_dir().join(format!(
+            "artemis-all-script-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join("script")).unwrap();
+        for name in [
+            "gamestart.ast",
+            "brandlogo.ast",
+            "scene_test.ast",
+            "pack.ast",
+        ] {
+            fs::write(directory.join("script").join(name), "ast={{{\"return\"}}}").unwrap();
+        }
+
+        let assets = AssetSource::open(&directory).unwrap();
+
+        assert_eq!(assets.list_scripts().unwrap(), ["gamestart.ast"]);
+        assert_eq!(assets.list_all_scripts().unwrap().len(), 4);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn opens_totsu_development_assets_with_lua_long_strings() {
         let root = Path::new("dev/unpacked_assets_totsu");

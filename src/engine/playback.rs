@@ -227,7 +227,7 @@ impl Engine {
                     .assets
                     .read(&intro)
                     .ok()
-                    .and_then(|bytes| ogg_duration(&bytes))
+                    .and_then(|bytes| ogg_continuation_delay(&bytes))
                     .map(|seconds| now + seconds);
                 (key, continuation, continue_at, false)
             };
@@ -705,8 +705,8 @@ impl Engine {
         let Some(voice) = self.voice.take() else {
             return;
         };
-        if let Some(sound) = self.sounds.get(&voice.active_key) {
-            stop_sound(sound);
+        if let Some(sound) = self.sounds.remove(&voice.active_key) {
+            stop_sound(&sound);
         }
         if let Some(gain) = self.voice_duck_restore_gain.take()
             && let Some(bgm) = self.bgm.as_mut()
@@ -750,9 +750,9 @@ fn update_bgm_playback(
     }
 
     if playback.continue_at.is_some_and(|at| now >= at) {
-        if let Some(sound) = sounds.get(&playback.active_key) {
-            stop_sound(sound);
-        }
+        // Schedule the continuation shortly before the intro endpoint. Do not
+        // stop the intro here: its final mixer block must finish naturally,
+        // otherwise the early handoff itself cuts off the end of the intro.
         let Some(key) = playback.take_continuation_if_due(now) else {
             return true;
         };

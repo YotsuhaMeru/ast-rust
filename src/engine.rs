@@ -15,7 +15,7 @@ mod tests;
 
 pub use self::script::discover_scripts;
 use self::{
-    audio::{ogg_duration, prepare_sound_for_quad_snd},
+    audio::{ogg_continuation_delay, ogg_duration, prepare_sound_for_quad_snd},
     external_map::ExternalMapLayout,
     graphics::{
         DialogueLayout, DialogueSprite, Viewport, draw_debug_info, draw_dialogue, draw_end,
@@ -28,7 +28,7 @@ use self::{
         spawn_movie_decoder, staff_image_base, staff_image_composite, staff_roll_duration,
     },
     scene::{
-        activate_image_tweens, animation_frame_at, apply_background_layer_to, apply_foreground_to,
+        activate_image_tweens, animation_frame_at, apply_background_layer_to,
         apply_framed_foreground_to, attach_foreground_to_frame, attach_image_animation,
         attach_image_composite, background_layer_from_command_with_skip,
         base_background_layer_from_command, draw_color_tone, evaluate_flag_condition,
@@ -223,6 +223,12 @@ struct MessagePortrait {
     file: String,
     face: Option<String>,
     path: String,
+}
+
+#[derive(Debug, Clone)]
+struct DelayedMessageEvent {
+    deadline: f64,
+    commands: Vec<Command>,
 }
 
 #[derive(Debug, Clone)]
@@ -753,6 +759,7 @@ pub struct Engine {
     transition_mask_material: Option<Material>,
     portrait_candidates: HashMap<String, MessagePortrait>,
     active_portrait: Option<MessagePortrait>,
+    delayed_message_events: VecDeque<DelayedMessageEvent>,
     layer_animations: Vec<LayerAnimation>,
     background_layer_animations: Vec<LayerAnimation>,
     quake: Option<QuakeEffect>,
@@ -839,6 +846,7 @@ impl Engine {
             transition_mask_material: None,
             portrait_candidates: HashMap::new(),
             active_portrait: None,
+            delayed_message_events: VecDeque::new(),
             layer_animations: Vec::new(),
             background_layer_animations: Vec::new(),
             quake: None,
@@ -890,6 +898,7 @@ impl Engine {
             self.handle_hotkeys().await?;
             self.update_bgm();
             self.update_audio_playbacks();
+            self.update_delayed_message_events();
             if self.should_advance() {
                 self.advance().await?;
             }
