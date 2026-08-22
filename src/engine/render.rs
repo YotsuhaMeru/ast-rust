@@ -505,11 +505,16 @@ impl Engine {
             let window_drawn = self
                 .draw_dialogue_sprite(dialogue_layout.window_sprite.as_ref(), now)
                 .await;
-            let speaker_drawn = !line.speaker.is_empty()
-                && self
-                    .draw_dialogue_sprite(dialogue_layout.speaker_sprite.as_ref(), now)
-                    .await;
-            let speaker_image_drawn = self.draw_message_name_image(&line.speaker).await;
+            let image_name_mode = self.assets.config().message_names_are_images();
+            let speaker_drawn = image_name_mode
+                || (!line.speaker.is_empty()
+                    && self
+                        .draw_dialogue_sprite(dialogue_layout.speaker_sprite.as_ref(), now)
+                        .await);
+            let name_image_drawn = self.draw_message_name_image(&line.speaker).await;
+            // Native image-name modes never fall back to text when an asset is
+            // absent; they report/omit the missing image and leave the layer blank.
+            let speaker_image_drawn = image_name_mode || name_image_drawn;
             let visible_characters = self.visible_message_characters();
             draw_dialogue(
                 &line,
@@ -534,7 +539,9 @@ impl Engine {
                     },
                 );
             }
-            if let Some(portrait) = self.active_portrait.clone() {
+            if self.assets.config().message_portraits_enabled
+                && let Some(portrait) = self.active_portrait.clone()
+            {
                 self.draw_message_portrait(&portrait, dialogue_layout.portrait_offset)
                     .await;
             }

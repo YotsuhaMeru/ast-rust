@@ -127,6 +127,14 @@ async fn run() -> Result<()> {
         Err(_) => None,
     };
 
+    let window_width = assets.config().logical_width.clamp(1, i64::from(u16::MAX)) as f32;
+    let window_height = assets.config().logical_height.clamp(1, i64::from(u16::MAX)) as f32;
+    request_new_screen_size(window_width, window_height);
+    // Macroquad updates its screen dimensions from the following resize event.
+    // Waiting one frame prevents the launcher or first game frame from retaining
+    // the previous game's/default 1280×720 viewport.
+    next_frame().await;
+
     let scripts = discover_scripts(&assets).context("failed to list AST scripts")?;
     let flowchart = FlowGraph::load(&assets, &scripts).context("failed to build flowchart")?;
     let script = match explicit_script {

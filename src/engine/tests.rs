@@ -221,6 +221,24 @@ fn raspberry_dialogue_layout_uses_flat_font_and_message_window_tables() {
 }
 
 #[test]
+fn aibeya_image_names_suppress_the_dummy_message_name_sprite() {
+    let source = r#"init={mw_name_image="on",system={ui_path="pc/",fg_ext=".png"},lang={ja="uija/"}} csv={
+        mw={bg01={file="mw/bg01",x=0,y=575,w=1024,h=195},name={file="mw/name/name_dummy",x=13,y=569,w=192,h=42}},
+        font={name01={left=13,top=569,size=36,width=192},adv01={left=115,top=605,size=38,width=750}}
+    }"#;
+    let config = GameConfig::from_table_source(source, "Aibeya table").unwrap();
+
+    let layout = DialogueLayout::from_config(&config);
+
+    assert!(config.message_names_are_images());
+    assert_eq!(layout.speaker_sprite, None);
+    assert_eq!(
+        config.message_name_image("ja", "綾希"),
+        Some(("pc/uija/mw/name/name_綾希.png".to_owned(), 13.0, 569.0))
+    );
+}
+
+#[test]
 fn real_raspberry_dialogue_layout_parses_string_encoded_font_metrics() {
     let root = std::path::Path::new("dev/unpacked_assets_raspberry");
     if !root.is_dir() {
@@ -302,6 +320,33 @@ fn hamidashi_dialogue_layout_uses_localized_body_font_and_mw_fallbacks() {
         macroquad::prelude::Rect::new(1085.0, 657.0, 24.0, 24.0)
     );
     assert_eq!(layout.portrait_offset, vec2(0.0, 420.0));
+}
+
+#[test]
+fn aibeya_dialogue_layout_treats_zero_clip_as_full_window_sprite() {
+    let root = std::path::Path::new("dev/unpacked_assets_aibeya");
+    if !root.is_dir() {
+        return;
+    }
+    let assets = AssetSource::open(root).unwrap();
+    let config = assets.config();
+    let layout = DialogueLayout::from_config(config);
+
+    assert_eq!((config.logical_width, config.logical_height), (1024, 768));
+    assert_eq!(
+        layout.window,
+        macroquad::prelude::Rect::new(0.0, 575.0, 1024.0, 195.0)
+    );
+    let window = layout.window_sprite.as_ref().unwrap();
+    assert_eq!(window.key, "pc/uija/mw/bg01.png");
+    assert_eq!(
+        window.source,
+        macroquad::prelude::Rect::new(0.0, 0.0, 1024.0, 195.0)
+    );
+    assert_eq!(layout.portrait_offset, vec2(0.0, 460.0));
+    assert!(config.message_names_are_images());
+    assert_eq!(layout.speaker_sprite, None);
+    assert!(!config.message_portraits_enabled);
 }
 
 #[test]
@@ -1378,8 +1423,10 @@ fn framed_foreground_uses_table_defaults_and_rejects_unknown_frames() {
 fn converts_message_portrait_assets_like_artemis() {
     assert_eq!(message_portrait_file("hiy_noa0500"), "hiy_noa0500");
     assert_eq!(message_portrait_file("asu_z1a0210"), "asu_noa0210");
+    assert_eq!(message_portrait_file("tak_bcb0000"), "tak_nob0000");
     assert_eq!(message_portrait_path(":fg/hiy/no/"), ":fa/hiy/fa/");
     assert_eq!(message_portrait_path(":fg/asu/z1/"), ":fa/asu/fa/");
+    assert_eq!(message_portrait_path(":fg/aki/bc/"), ":fa/aki/fa/");
 }
 
 #[test]

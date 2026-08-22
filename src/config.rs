@@ -61,6 +61,7 @@ pub struct GameConfig {
     pub message_hide_milliseconds: i64,
     pub message_milliseconds: i64,
     pub message_name_mode: String,
+    pub message_portraits_enabled: bool,
     pub selection_milliseconds: i64,
     pub selection_delay_milliseconds: i64,
     pub ui_fade_milliseconds: i64,
@@ -111,6 +112,7 @@ impl Default for GameConfig {
             message_hide_milliseconds: 100,
             message_milliseconds: 250,
             message_name_mode: String::new(),
+            message_portraits_enabled: true,
             selection_milliseconds: 200,
             selection_delay_milliseconds: 50,
             ui_fade_milliseconds: 250,
@@ -146,6 +148,7 @@ impl GameConfig {
         assign(&mut config.start_script, root.string("start_script01"));
         assign(&mut config.brand_script, root.string("brand_script"));
         assign(&mut config.font_path, root.string("font01"));
+        let has_logical_scale = root.table("game_scale").is_some();
         if let Some(scale) = root.table("game_scale") {
             assign_integer(
                 &mut config.logical_width,
@@ -175,6 +178,15 @@ impl GameConfig {
         );
         assign_integer(&mut config.message_milliseconds, root.integer("mw_time"));
         assign(&mut config.message_name_mode, root.string("mw_namemode"));
+        if let Some(value) = root.integer("config_mw_face") {
+            config.message_portraits_enabled = value != 0;
+        }
+        // Older Artemis message scripts use a boolean switch and construct
+        // `mw/name/name_<speaker>` themselves. Keep this distinct from the
+        // newer prefix-driven `mw_namemode="img"` convention.
+        if config.message_name_mode.is_empty() && root.string("mw_name_image") == Some("on") {
+            config.message_name_mode = "legacy_img".to_owned();
+        }
         assign_integer(
             &mut config.selection_milliseconds,
             root.integer("select_time"),
@@ -209,6 +221,13 @@ impl GameConfig {
             assign(&mut config.sound_extension, system.string("sound_ext"));
             assign_integer(&mut config.stage_width, system.integer("game_width"));
             assign_integer(&mut config.stage_height, system.integer("game_height"));
+        }
+        // Artemis titles without `game_scale` use the platform stage resolution
+        // directly for scenario and UI coordinates. Keeping the 1280×720 defaults
+        // here made older 4:3 games render into, and retain, the wrong window size.
+        if !has_logical_scale {
+            config.logical_width = config.stage_width;
+            config.logical_height = config.stage_height;
         }
 
         if let Some(mpath) = root.table("mpath") {
@@ -400,17 +419,25 @@ impl GameConfig {
         )
     }
 
-    /// Resolves Artemis' image-only message-name convention.
+    pub fn message_names_are_images(&self) -> bool {
+        matches!(self.message_name_mode.as_str(), "img" | "legacy_img")
+    }
+
+    /// Resolves Artemis' image-only message-name conventions.
     ///
-    /// The original message runtime concatenates the localized UI directory,
-    /// `csv.mw.name.file`, and the displayed speaker name, then lowercases the
-    /// complete path. Games using normal text names do not enter this path.
+    /// Newer runtimes append the speaker to `csv.mw.name.file`. Legacy
+    /// runtimes gated by `mw_name_image="on"` ignore that field (which points
+    /// at a hidden dummy layer) and load `mw/name/name_<speaker>` instead.
     pub fn message_name_image(&self, language: &str, speaker: &str) -> Option<(String, f32, f32)> {
-        if self.message_name_mode != "img" || speaker.is_empty() {
+        if !self.message_names_are_images() || speaker.is_empty() {
             return None;
         }
         let record = self.message_window_entry("name")?;
-        let file = format!("{}{speaker}", record.string("file")?);
+        let file = match self.message_name_mode.as_str() {
+            "img" => format!("{}{speaker}", record.string("file")?),
+            "legacy_img" => format!("mw/name/name_{speaker}"),
+            _ => return None,
+        };
         let key = self.ui_asset(language, &file).to_lowercase();
         let x = record.integer("x").unwrap_or_default() as f32;
         let y = record.integer("y").unwrap_or_default() as f32;
@@ -907,6 +934,34 @@ mod tests {
     }
 
     #[test]
+    fn resolves_legacy_aibeya_image_names_without_using_the_dummy_layer() {
+        let config = GameConfig::from_table_source(
+            r#"init={mw_name_image="on",system={ui_path="pc/",fg_ext=".png"},lang={ja="uija/"}} csv={mw={name={file="mw/name/name_dummy",x=13,y=569,w=192,h=42}}}"#,
+            "Aibeya table",
+        )
+        .unwrap();
+
+        assert!(config.message_names_are_images());
+        assert_eq!(config.message_name_mode, "legacy_img");
+        assert_eq!(
+            config.message_name_image("ja", "綾希"),
+            Some(("pc/uija/mw/name/name_綾希.png".to_owned(), 13.0, 569.0))
+        );
+    }
+
+    #[test]
+    fn parses_aibeya_message_portrait_setting_without_affecting_other_defaults() {
+        let aibeya =
+            GameConfig::from_table_source(r#"init={config_mw_face=0}"#, "Aibeya table").unwrap();
+        let raspberry =
+            GameConfig::from_table_source(r#"init={config_mw_face=1}"#, "Raspberry table").unwrap();
+
+        assert!(!aibeya.message_portraits_enabled);
+        assert!(raspberry.message_portraits_enabled);
+        assert!(GameConfig::default().message_portraits_enabled);
+    }
+
+    #[test]
     fn normal_message_names_do_not_resolve_as_images() {
         let config = GameConfig::from_table_source(
             r#"init={system={ui_path="pc/",fg_ext=".png"},lang={ja="uija/"}} csv={mw={name={file="mw/mw",x=264,y=477,w=208,h=52}}}"#,
@@ -914,6 +969,7 @@ mod tests {
         )
         .unwrap();
 
+        assert!(!config.message_names_are_images());
         assert_eq!(config.message_name_image("ja", "華乃"), None);
     }
 

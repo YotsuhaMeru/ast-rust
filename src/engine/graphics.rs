@@ -333,7 +333,12 @@ impl DialogueLayout {
                 ),
                 record_number(speaker_window, "h", 48.0),
             ),
-            speaker_sprite: dialogue_sprite(config, speaker_window, speaker_window, false),
+            // Image-name runtimes own this layer dynamically. Their table entry
+            // may be a visible dummy image (Aibeya), so it must not be rendered
+            // as ordinary message-window chrome.
+            speaker_sprite: (!config.message_names_are_images())
+                .then(|| dialogue_sprite(config, speaker_window, speaker_window, false))
+                .flatten(),
             speaker_font_size,
             speaker_baseline_offset: speaker_top_spacing + f32::from(configured_speaker_font_size),
             speaker_color: record_color(speaker_font, "color", WHITE),
@@ -368,9 +373,13 @@ fn dialogue_sprite(
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
+    // Native `lyc2` treats an all-zero clip as "no clipping". Aibeya uses
+    // clip="0,0,0,0" for its 1024×193 message background; forwarding that as
+    // a literal zero-area texture source makes the complete window disappear.
     let source = record
         .string("clip")
         .and_then(parse_clip)
+        .filter(|clip| clip.w > 0.0 && clip.h > 0.0)
         .unwrap_or(Rect::new(0.0, 0.0, width, height));
     Some(DialogueSprite {
         key: config.ui_asset("ja", file),

@@ -434,6 +434,7 @@ pub(super) fn framed_foreground_offset(frame: &FramedForeground, now: f64) -> Ve
 pub(super) fn message_portrait_path(path: &str) -> String {
     path.replace(":fg", ":fa")
         .replace("/no/", "/fa/")
+        .replace("/bc/", "/fa/")
         .replace("/b1/", "/fa/")
         .replace("/b2/", "/fa/")
         .replace("/c1/", "/fa/")
@@ -443,7 +444,7 @@ pub(super) fn message_portrait_path(path: &str) -> String {
 }
 
 pub(super) fn message_portrait_file(file: &str) -> String {
-    for marker in ["_b1", "_b2", "_c1", "_c2", "_z1", "_z2"] {
+    for marker in ["_bc", "_b1", "_b2", "_c1", "_c2", "_z1", "_z2"] {
         if let Some(index) = file.find(marker) {
             let mut converted = file.to_owned();
             converted.replace_range(index..index + marker.len(), "_no");
